@@ -513,6 +513,7 @@ class HybridCacheController(BaseHiCacheController):
 
         ack_start_event, ack_finish_event, timing_enabled = make_timing_event_pair()
 
+        self._order_load_behind_forward()
         with device_module.stream(self.load_stream):
             producer_event.start_event.wait(self.load_stream)
             ack_start_event.record()

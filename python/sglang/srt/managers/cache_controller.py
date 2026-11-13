@@ -297,6 +297,7 @@ class HiCacheController:
 
         self.write_stream = device_module.Stream()
         self.load_stream = device_module.Stream()
+        self.forward_stream: torch.cuda.Stream | None = None
 
         # If a storage backend is provided at startup, treat it as an implicit attach,
         # so init/runtime share the same lifecycle semantics and code paths.
@@ -779,6 +780,36 @@ class HiCacheController:
         else:
             raise ValueError(f"Unsupported io backend")
 
+    def register_forward_stream(self, forward_stream: torch.cuda.Stream) -> None:
+        """Record the stream on which the worker's forwards run.
+
+        :param forward_stream: Stream whose forwards write the device pool this
+            controller loads into.
+        """
+        self.forward_stream = forward_stream
+
+    def _order_load_behind_forward(self) -> None:
+        """Make the load stream wait for every forward already queued.
+
+        A device slot may receive data from a stream only if every write that
+        an already-launched forward can still make to that slot is ordered
+        before it. The slots a load copies into may have been released by a
+        request that finished while a forward still containing it was in
+        flight. That forward goes on writing the request's over-allocated
+        slots, and the scheduler stream that starts the load is ordered behind
+        the forward's reads only, so the load stream takes the ordering here.
+        The batch that consumes the load is launched after this call, so it is
+        never part of what the load waits for.
+
+        :raises RuntimeError: If no forward stream is registered.
+        """
+        if self.forward_stream is None:
+            raise RuntimeError(
+                "HiCache cannot load to the device pool before the worker's "
+                "forward stream is registered."
+            )
+        self.load_stream.wait_stream(self.forward_stream)
+
     def start_loading(self) -> int:
         if len(self.load_queue) == 0:
             return -1
@@ -794,6 +825,7 @@ class HiCacheController:
 
         ack_start_event, ack_finish_event, timing_enabled = make_timing_event_pair()
 
+        self._order_load_behind_forward()
         with device_module.stream(self.load_stream):
             producer_event.start_event.wait(self.load_stream)
             ack_start_event.record()

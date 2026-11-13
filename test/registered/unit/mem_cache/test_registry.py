@@ -251,6 +251,9 @@ class TestDefaultRadixCacheFactory(CustomTestCase):
                 params=ctx.params, server_args=ctx.server_args
             )
             ctx.tp_worker.register_hicache_layer_transfer_counter.assert_called_once()
+            result.cache_controller.register_forward_stream.assert_called_once_with(
+                ctx.tp_worker.model_runner.forward_stream
+            )
             self.assertIs(result, fake_module.HiRadixCache.return_value)
 
     def test_unified_radix_cache_when_hierarchical_and_hybrid_ssm(self):
@@ -271,6 +274,9 @@ class TestDefaultRadixCacheFactory(CustomTestCase):
                 ctx.server_args, ctx.params
             )
             ctx.tp_worker.register_hicache_layer_transfer_counter.assert_called_once()
+            result.cache_controller.register_forward_stream.assert_called_once_with(
+                ctx.tp_worker.model_runner.forward_stream
+            )
             self.assertIs(result, fake_radix.UnifiedRadixCache.return_value)
 
     def test_unified_radix_cache_when_hierarchical_and_hybrid_swa(self):
@@ -291,6 +297,9 @@ class TestDefaultRadixCacheFactory(CustomTestCase):
                 ctx.server_args, ctx.params
             )
             ctx.tp_worker.register_hicache_layer_transfer_counter.assert_called_once()
+            result.cache_controller.register_forward_stream.assert_called_once_with(
+                ctx.tp_worker.model_runner.forward_stream
+            )
             self.assertIs(result, fake_radix.UnifiedRadixCache.return_value)
 
     def test_unified_radix_cache_when_hierarchical_and_dsa(self):
@@ -312,6 +321,9 @@ class TestDefaultRadixCacheFactory(CustomTestCase):
                 ctx.server_args, ctx.params
             )
             ctx.tp_worker.register_hicache_layer_transfer_counter.assert_called_once()
+            result.cache_controller.register_forward_stream.assert_called_once_with(
+                ctx.tp_worker.model_runner.forward_stream
+            )
             self.assertIs(result, fake_radix.UnifiedRadixCache.return_value)
 
     def test_swa_radix_cache_when_hybrid_swa(self):

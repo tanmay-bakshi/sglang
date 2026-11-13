@@ -21,6 +21,8 @@ from sglang.srt.utils.tensor_bridge import use_mlx
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
+    from sglang.srt.managers.cache_controller import HiCacheController
+    from sglang.srt.managers.tp_worker import TpModelWorker
     from sglang.srt.server_args import ServerArgs
 
 logger = logging.getLogger(__name__)
@@ -123,8 +125,8 @@ def default_radix_cache_factory(ctx: TreeCacheBuildContext) -> BasePrefixCache:
             from sglang.srt.mem_cache.hiradix_cache import HiRadixCache
 
             cache = HiRadixCache(params=params, server_args=server_args)
-        ctx.tp_worker.register_hicache_layer_transfer_counter(
-            cache.cache_controller.layer_done_counter
+        _connect_hicache_to_worker(
+            cache_controller=cache.cache_controller, tp_worker=ctx.tp_worker
         )
         return cache
 
@@ -160,6 +162,23 @@ def default_radix_cache_factory(ctx: TreeCacheBuildContext) -> BasePrefixCache:
     return RadixCache(params)
 
 
+def _connect_hicache_to_worker(
+    *, cache_controller: HiCacheController, tp_worker: TpModelWorker
+) -> None:
+    """Introduce a hierarchical cache's controller and its worker to each other.
+
+    The worker waits on the controller's per-layer load progress, and the
+    controller orders its loads behind the worker's forward stream.
+
+    :param cache_controller: Controller that loads into the device pool.
+    :param tp_worker: Worker whose forwards read and write that pool.
+    """
+    tp_worker.register_hicache_layer_transfer_counter(
+        cache_controller.layer_done_counter
+    )
+    cache_controller.register_forward_stream(tp_worker.model_runner.forward_stream)
+
+
 def _create_unified_radix_cache(
     ctx: TreeCacheBuildContext,
     server_args: ServerArgs,
@@ -187,8 +206,8 @@ def _create_unified_radix_cache(
     cache = UnifiedRadixCache(params)
     if ctx.enable_hierarchical_cache:
         cache.init_hicache(server_args, params)
-        ctx.tp_worker.register_hicache_layer_transfer_counter(
-            cache.cache_controller.layer_done_counter
+        _connect_hicache_to_worker(
+            cache_controller=cache.cache_controller, tp_worker=ctx.tp_worker
         )
     return cache
 
