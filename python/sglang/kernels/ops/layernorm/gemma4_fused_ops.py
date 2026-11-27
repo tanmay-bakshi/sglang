@@ -156,6 +156,31 @@ def _gemma_qkv_rmsnorm_store(
 
 
 @triton.jit
+def _gemma_qk_eq_v_rmsnorm_store(
+    K_ptr,
+    V_ptr,
+    K_w_ptr,
+    stride_k_m,
+    stride_v_m,
+    m,
+    h,
+    cols,
+    mask,
+    HEAD_DIM: tl.constexpr,
+    eps,
+):
+    off_k = m * stride_k_m + h * HEAD_DIM + cols
+    off_v = m * stride_v_m + h * HEAD_DIM + cols
+    x = tl.load(K_ptr + off_k, mask=mask, other=0.0).to(tl.float32)
+    rrms = tl.rsqrt(tl.sum(x * x, axis=0) / HEAD_DIM + eps)
+    v_out = x * rrms
+    w = tl.load(K_w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    k_out = v_out * w
+    tl.store(K_ptr + off_k, k_out.to(K_ptr.dtype.element_ty), mask=mask)
+    tl.store(V_ptr + off_v, v_out.to(V_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit
 def _gemma_qkv_rmsnorm_kernel(
     Q_ptr,
     K_ptr,
@@ -170,6 +195,7 @@ def _gemma_qkv_rmsnorm_kernel(
     HEAD_DIM: tl.constexpr,
     eps,
     HAS_KV: tl.constexpr,
+    K_EQ_V: tl.constexpr,
     BY_HEAD: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -195,6 +221,21 @@ def _gemma_qkv_rmsnorm_kernel(
             _gemma_qkv_rmsnorm_store(
                 Q_ptr, Q_w_ptr, stride_q_m, m, h_all, cols, mask, HEAD_DIM, eps, True
             )
+        elif HAS_KV and K_EQ_V:
+            h = h_all - NUM_Q_HEADS
+            _gemma_qk_eq_v_rmsnorm_store(
+                K_ptr,
+                V_ptr,
+                K_w_ptr,
+                stride_k_m,
+                stride_v_m,
+                m,
+                h,
+                cols,
+                mask,
+                HEAD_DIM,
+                eps,
+            )
         elif HAS_KV and h_all < NUM_Q_HEADS + NUM_KV_HEADS:
             h = h_all - NUM_Q_HEADS
             _gemma_qkv_rmsnorm_store(
@@ -212,33 +253,49 @@ def _gemma_qkv_rmsnorm_kernel(
             )
 
         if HAS_KV:
-            for h in tl.static_range(NUM_KV_HEADS):
-                _gemma_qkv_rmsnorm_store(
-                    K_ptr,
-                    K_w_ptr,
-                    stride_k_m,
-                    m,
-                    h,
-                    cols,
-                    mask,
-                    HEAD_DIM,
-                    eps,
-                    True,
-                )
+            if K_EQ_V:
+                for h in tl.static_range(NUM_KV_HEADS):
+                    _gemma_qk_eq_v_rmsnorm_store(
+                        K_ptr,
+                        V_ptr,
+                        K_w_ptr,
+                        stride_k_m,
+                        stride_v_m,
+                        m,
+                        h,
+                        cols,
+                        mask,
+                        HEAD_DIM,
+                        eps,
+                    )
+            else:
+                for h in tl.static_range(NUM_KV_HEADS):
+                    _gemma_qkv_rmsnorm_store(
+                        K_ptr,
+                        K_w_ptr,
+                        stride_k_m,
+                        m,
+                        h,
+                        cols,
+                        mask,
+                        HEAD_DIM,
+                        eps,
+                        True,
+                    )
 
-            for h in tl.static_range(NUM_KV_HEADS):
-                _gemma_qkv_rmsnorm_store(
-                    V_ptr,
-                    Q_w_ptr,
-                    stride_v_m,
-                    m,
-                    h,
-                    cols,
-                    mask,
-                    HEAD_DIM,
-                    eps,
-                    False,
-                )
+                for h in tl.static_range(NUM_KV_HEADS):
+                    _gemma_qkv_rmsnorm_store(
+                        V_ptr,
+                        Q_w_ptr,
+                        stride_v_m,
+                        m,
+                        h,
+                        cols,
+                        mask,
+                        HEAD_DIM,
+                        eps,
+                        False,
+                    )
 
 
 def gemma_qkv_rmsnorm(
@@ -251,6 +308,7 @@ def gemma_qkv_rmsnorm(
     num_kv_heads: int,
     head_dim: int,
     eps: float = 1e-6,
+    k_eq_v: bool = False,
 ) -> None:
     """In-place fused RMSNorm on Q, K, V for Gemma4 attention.
 
@@ -278,7 +336,8 @@ def gemma_qkv_rmsnorm(
         assert k_weight is not None and k_weight.shape[-1] == head_dim
 
     if M <= 256:
-        total_heads = num_q_heads + (2 * num_kv_heads if has_kv else 0)
+        kv_progs = num_kv_heads if (has_kv and k_eq_v) else (2 * num_kv_heads if has_kv else 0)
+        total_heads = num_q_heads + kv_progs
         _gemma_qkv_rmsnorm_kernel[(M, total_heads)](
             q,
             k if has_kv else q,
@@ -293,6 +352,7 @@ def gemma_qkv_rmsnorm(
             HEAD_DIM=head_dim,
             eps=eps,
             HAS_KV=has_kv,
+            K_EQ_V=bool(has_kv and k_eq_v),
             BY_HEAD=True,
             BLOCK=BLOCK,
         )
@@ -312,6 +372,7 @@ def gemma_qkv_rmsnorm(
         HEAD_DIM=head_dim,
         eps=eps,
         HAS_KV=has_kv,
+        K_EQ_V=bool(has_kv and k_eq_v),
         BY_HEAD=False,
         BLOCK=BLOCK,
     )

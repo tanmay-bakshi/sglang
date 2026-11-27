@@ -1300,8 +1300,12 @@ def use_cutedsl_bf16_gemm(m: int, n: int, k: int) -> bool:
     back to cuBLAS."""
     if k % 8 != 0:  # TMA requires 16B-aligned rows
         return False
-    if n < 1024 or k < 2048 or k > 6144:
+    if n < 1024 or k < 2048:
         return False
+    if k > 6144:
+        # Cold-HBM B300 measurements (Full O 5376x8192, Draft fc 5376x32256):
+        # TGV beats cuBLAS Split-K by 1.7-6.3 us for N <= 6144, M <= 64.
+        return n <= 6144 and m <= 64
     ragged = m % 16 != 0
     if n <= 1024:
         return m <= 512 and (m >= 48 or m % 16 >= 9)
@@ -1312,11 +1316,14 @@ def use_cutedsl_bf16_gemm(m: int, n: int, k: int) -> bool:
     if k < 4096:
         return k >= 3072 and 25 <= m <= 48 and ragged
     if n <= 6144:
-        if m <= 64:
-            return m <= 32 or k >= 6144 or ragged
-        return m <= 72 and k >= 6144 and ragged
+        # SWA O (5376x4096) wins across M <= 96 on cold HBM B300.
+        return m <= 96
     if n <= 8192:
-        return m <= 48 or (m <= 63 and ragged)
+        # SWA QKV (8192x5376) wins across M <= 128 on cold HBM B300.
+        return m <= 128
+    if n <= 9216:
+        # Full QK no-dup-V (9216x5376) wins for M <= 32 and avoids cuBLAS Split-K.
+        return m <= 32 or (k >= 6144 and m <= 48 and ragged)
     return n <= 12288 and k >= 6144 and (m <= 32 or (m <= 48 and ragged))
 
 

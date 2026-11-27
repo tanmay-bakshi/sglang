@@ -54,16 +54,37 @@ def project(
         return project_pair(
             codes, scales, undo, weight, weight_scales, alpha, (256, 256), (2, 2)
         )
-    if 32 < rows <= 128:
-        return triton_project(codes, scales, undo, weight, weight_scales, alpha)
+    out_features = weight.shape[0]
+    if out_features >= 16384:
+        # Wide projections (e.g. gate_up N=21504): Triton wins on cold HBM for
+        # M in [17, 64]; 2x2 clustered CuTe-DSL wins for M >= 65.
+        if 16 < rows <= 64:
+            return triton_project(codes, scales, undo, weight, weight_scales, alpha)
+        if rows <= 8:
+            return project_pair(
+                codes, scales, undo, weight, weight_scales, alpha, (256, 16), (2, 1)
+            )
+        if rows <= 16:
+            return project_pair(
+                codes, scales, undo, weight, weight_scales, alpha, (256, 32), (2, 1)
+            )
+        return project_pair(
+            codes, scales, undo, weight, weight_scales, alpha, (256, 128), (2, 2)
+        )
+    # Narrow projections (e.g. down_proj N=5376): avoid Triton (24 us cliff);
+    # tile_n=64 doubles CTA occupancy for M in [17, 96], 2x2 cluster wins >= 97.
     if rows <= 8:
-        tile_n = 16
-    elif rows <= 16:
-        tile_n = 32
-    elif rows <= 32:
-        tile_n = 64
-    else:
-        tile_n = 128
+        return project_pair(
+            codes, scales, undo, weight, weight_scales, alpha, (256, 16), (2, 1)
+        )
+    if rows <= 16:
+        return project_pair(
+            codes, scales, undo, weight, weight_scales, alpha, (256, 32), (2, 1)
+        )
+    if rows <= 96:
+        return project_pair(
+            codes, scales, undo, weight, weight_scales, alpha, (256, 64), (2, 1)
+        )
     return project_pair(
-        codes, scales, undo, weight, weight_scales, alpha, (256, tile_n), (2, 1)
+        codes, scales, undo, weight, weight_scales, alpha, (256, 128), (2, 2)
     )

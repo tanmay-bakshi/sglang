@@ -45,6 +45,7 @@ from sglang.srt.distributed import (
 from sglang.srt.environ import envs
 from sglang.srt.layers.layernorm import Gemma4RMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
+    MergedColumnParallelLinear,
     QKVParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
@@ -59,7 +60,10 @@ from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp4LinearMetho
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
-from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
+from sglang.srt.layers.vocab_parallel_embedding import (
+    ParallelLMHead,
+    VocabParallelEmbedding,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
@@ -82,7 +86,68 @@ def get_attention_sliding_window_size(config):
     return config.sliding_window - 1
 
 
-Gemma4TextScaledWordEmbedding = Gemma3TextScaledWordEmbedding
+class Gemma4TextScaledWordEmbedding(VocabParallelEmbedding):
+    """TP-sharded scaled word embedding for Gemma4 (also used as tied lm_head).
+
+    Subclassing VocabParallelEmbedding shards the 262k vocab table across TP ranks
+    and exposes ``shard_indices`` so LogitsProcessor gathers exact vocab shards
+    and DFLASH folds its draft greedy head into the draft CUDA graph.
+    """
+
+    def __init__(
+        self,
+        num_embeddings: int,
+        embedding_dim: int,
+        padding_idx: Optional[int] = None,
+        embed_scale: Optional[float] = 1.0,
+        prefix: str = "",
+    ):
+        super().__init__(
+            num_embeddings=num_embeddings,
+            embedding_dim=embedding_dim,
+            prefix=prefix,
+        )
+        self.padding_idx = padding_idx
+        self.embed_scale = embed_scale
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        out = super().forward(input_ids)
+        if self.embed_scale is not None and self.embed_scale != 1.0:
+            out = out * self.embed_scale
+        return out
+
+
+class QKParallelLinear(MergedColumnParallelLinear):
+    """Fused Q+K column-parallel linear for Gemma4 ``attention_k_eq_v`` layers.
+
+    Eliminates duplicating ``k_proj`` into a separate ``v`` slice (e.g. 9216 vs
+    10240 output rows at TP=2) while remaining compatible with ``q``/``k``/``v``
+    stacked-parameter loaders.
+    """
+
+    _SHARD_MAP = {"q": 0, "k": 1}
+
+    def weight_loader(
+        self,
+        param: torch.nn.Parameter,
+        loaded_weight: torch.Tensor,
+        loaded_shard_id: Optional[Union[str, int]] = None,
+    ):
+        if loaded_shard_id == "v":
+            return
+        mapped = self._SHARD_MAP.get(loaded_shard_id, loaded_shard_id)
+        return super().weight_loader(param, loaded_weight, mapped)
+
+    def weight_loader_v2(
+        self,
+        param: torch.nn.Parameter,
+        loaded_weight: torch.Tensor,
+        loaded_shard_id: Optional[Union[str, int]] = None,
+    ):
+        if loaded_shard_id == "v":
+            return
+        mapped = self._SHARD_MAP.get(loaded_shard_id, loaded_shard_id)
+        return super().weight_loader_v2(param, loaded_weight, mapped)
 
 
 class Gemma4MLP(Gemma3MLP):
@@ -418,15 +483,32 @@ class Gemma4Attention(nn.Module):
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
 
-        self.qkv_proj = QKVParallelLinear(
-            hidden_size,
-            self.head_dim,
-            self.total_num_heads,
-            self.total_num_kv_heads,
-            bias=config.attention_bias,
-            quant_config=quant_config,
-            prefix=add_prefix("qkv_proj", prefix),
+        self.use_qk_proj = bool(
+            getattr(config, "attention_k_eq_v", False)
+            and layer_type == "full_attention"
+            and self.total_num_kv_heads >= tp_size
         )
+        if self.use_qk_proj:
+            self.qkv_proj = QKParallelLinear(
+                hidden_size,
+                [
+                    self.total_num_heads * self.head_dim,
+                    self.total_num_kv_heads * self.head_dim,
+                ],
+                bias=config.attention_bias,
+                quant_config=quant_config,
+                prefix=add_prefix("qkv_proj", prefix),
+            )
+        else:
+            self.qkv_proj = QKVParallelLinear(
+                hidden_size,
+                self.head_dim,
+                self.total_num_heads,
+                self.total_num_kv_heads,
+                bias=config.attention_bias,
+                quant_config=quant_config,
+                prefix=add_prefix("qkv_proj", prefix),
+            )
         self.o_proj = RowParallelLinear(
             self.total_num_heads * self.head_dim,
             hidden_size,
@@ -521,7 +603,11 @@ class Gemma4Attention(nn.Module):
         **kwargs,
     ):
         qkv, _ = self.qkv_proj(hidden_states)
-        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        if self.use_qk_proj:
+            q, k = qkv.split([self.q_size, self.kv_size], dim=-1)
+            v = None
+        else:
+            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
         # Fused Q/K/V RMSNorm: replaces three separate norm kernels with one.
         # Preconditions for the fused path: tensors on CUDA or XPU (the kernel
@@ -533,6 +619,7 @@ class Gemma4Attention(nn.Module):
         )
         use_fused_qkv_norm_rope = (
             self._use_fused_qkv_norm_rope
+            and not self.use_qk_proj
             and not is_kv_shared
             and qkv.is_cuda
             and qkv.dtype == torch.bfloat16
@@ -592,6 +679,12 @@ class Gemma4Attention(nn.Module):
                 k = None
                 v = None
             else:
+                if self.use_qk_proj:
+                    v = torch.empty(
+                        (k.shape[0], self.kv_size),
+                        dtype=k.dtype,
+                        device=k.device,
+                    )
                 gemma_qkv_rmsnorm(
                     q,
                     k,
@@ -602,6 +695,7 @@ class Gemma4Attention(nn.Module):
                     num_kv_heads=self.num_kv_heads,
                     head_dim=self.head_dim,
                     eps=self.q_norm.eps,
+                    k_eq_v=self.use_qk_proj,
                 )
                 # Match the original norm path's output shapes: q stays 2D,
                 # k/v become 3D so the subsequent `.flatten(-2, -1)` works.
@@ -617,10 +711,10 @@ class Gemma4Attention(nn.Module):
                 k = None
                 v = None
             else:
-                k = k.unflatten(-1, (self.num_kv_heads, self.head_dim))
-                k = self.k_norm(k)
-                v = v.unflatten(-1, (self.num_kv_heads, self.head_dim))
-                v = self.v_norm(v)
+                k_raw = k.unflatten(-1, (self.num_kv_heads, self.head_dim))
+                v_raw = k_raw if self.use_qk_proj else v.unflatten(-1, (self.num_kv_heads, self.head_dim))
+                k = self.k_norm(k_raw)
+                v = self.v_norm(v_raw)
 
         # Apply rotary embedding
         use_fused_kv = False
@@ -970,7 +1064,7 @@ class Gemma4TextModel(PreTrainedModel):
             and self.hidden_size_per_layer_input
             and self.hidden_size_per_layer_input > 0
         ):
-            self.embed_tokens_per_layer = Gemma4TextScaledWordEmbedding(
+            self.embed_tokens_per_layer = Gemma3TextScaledWordEmbedding(
                 self.vocab_size_per_layer_input,
                 config.num_hidden_layers * self.hidden_size_per_layer_input,
                 self.padding_idx,
@@ -1532,7 +1626,7 @@ class Gemma4ForCausalLM(PreTrainedModel):
         shard so the weights can be shared.
         """
         tp_size = get_parallel().tp_size
-        if tp_size <= 1:
+        if tp_size <= 1 or weight.shape[0] < self.config.vocab_size:
             return weight
         tp_rank = get_parallel().tp_rank
         shard_size = (weight.shape[0] + tp_size - 1) // tp_size

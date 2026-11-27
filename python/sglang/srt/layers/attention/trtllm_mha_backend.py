@@ -152,6 +152,15 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 device=model_runner.device,
             ),
         )
+        # Pre-allocated zero semaphore buffer reused across trtllm-gen decode
+        # launches (the kernel self-resets counters on exit, avoiding 60x/step
+        # torch.zeros FillFunctor launches). 64 KiB covers up to 16,384 (bs*H).
+        self._multi_ctas_kv_counter_buffer = torch.zeros(
+            65536, dtype=torch.uint8, device=model_runner.device
+        )
+        self._sm_count = torch.cuda.get_device_properties(
+            model_runner.device
+        ).multi_processor_count
 
         # CUDA graph state
         self.decode_cuda_graph_metadata = {}
@@ -205,6 +214,30 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         #   KV bf16: q_type = bf16, out_type=model_runner.dtype
         #   KV fp8: q_type = fp8, out_type=model_runner.dtype
         self.is_xqa_impl = is_sm90_supported() or is_sm120_supported()
+
+    def _get_multi_ctas_kv_counter_buffer(
+        self,
+        q: torch.Tensor,
+        q_len_per_req: Optional[int] = 1,
+        cum_seq_lens_q: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if cum_seq_lens_q is not None:
+            batch_size = int(cum_seq_lens_q.shape[0]) - 1
+        elif q_len_per_req is not None and q_len_per_req > 0:
+            batch_size = int(q.shape[0]) // int(q_len_per_req)
+        else:
+            batch_size = int(q.shape[0])
+        num_qo_heads = int(q.shape[1])
+        num_sem = ((max(batch_size * num_qo_heads, self._sm_count) + 7) // 8) * 8
+        req_bytes = num_sem * 4
+        if (
+            self._multi_ctas_kv_counter_buffer.numel() < req_bytes
+            or self._multi_ctas_kv_counter_buffer.device != q.device
+        ):
+            self._multi_ctas_kv_counter_buffer = torch.zeros(
+                max(req_bytes, 65536), dtype=torch.uint8, device=q.device
+            )
+        return self._multi_ctas_kv_counter_buffer
 
     def _check_decode_kv_access(self) -> None:
         supported_kinds = {
@@ -1081,6 +1114,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get(),
             out_dtype=self.q_data_type,  # model_runner.dtype
             kv_cache_sf=kv_cache_block_scales,
+            multi_ctas_kv_counter_buffer=self._get_multi_ctas_kv_counter_buffer(q, 1),
         )
         if self.is_nvfp4_kvcache and o.dtype != self.q_data_type:
             o = o.to(self.q_data_type)
@@ -1210,6 +1244,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get(),
                     out_dtype=self.q_data_type,
                     q_len_per_req=1,
+                    multi_ctas_kv_counter_buffer=self._get_multi_ctas_kv_counter_buffer(q, 1),
                 )
             elif self.forward_metadata.is_ragged_verify:
                 o = flashinfer.decode.trtllm_batch_decode_with_kv_cache(
@@ -1228,6 +1263,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     q_len_per_req=None,
                     max_q_len=self.forward_metadata.max_seq_len_q,
                     cum_seq_lens_q=self.forward_metadata.cu_seqlens_q,
+                    multi_ctas_kv_counter_buffer=self._get_multi_ctas_kv_counter_buffer(
+                        q, None, self.forward_metadata.cu_seqlens_q
+                    ),
                 )
             else:
                 o = flashinfer.decode.trtllm_batch_decode_with_kv_cache(
@@ -1244,6 +1282,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get(),
                     out_dtype=self.q_data_type,
                     q_len_per_req=self.forward_metadata.max_seq_len_q,
+                    multi_ctas_kv_counter_buffer=self._get_multi_ctas_kv_counter_buffer(
+                        q, self.forward_metadata.max_seq_len_q
+                    ),
                 )
         else:
 
