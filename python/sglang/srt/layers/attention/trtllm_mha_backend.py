@@ -6,6 +6,7 @@ The kernel supports sm100 only, with sliding window and attention sink features.
 """
 
 import logging
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -1031,6 +1032,89 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             k_scale, v_scale, layer, layer.head_dim // 16
         )
         return kv_cache, kv_cache_block_scales
+
+    def get_gemma4_design_c_mla_q_len(
+        self,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        packed_buf: torch.Tensor,
+        num_tokens: int,
+        sinks=None,
+    ) -> int:
+        """Return packed q_len_per_req (>0) when single-load Blackwell Design C MLA applies."""
+        if (
+            os.environ.get("SGLANG_GEMMA4_DESIGN_C_MLA", "1") == "0"
+            or self.is_nvfp4_kvcache
+            or self.is_xqa_impl
+            or self.data_type != torch.bfloat16
+            or self.q_data_type != torch.bfloat16
+            or self.page_size != 64
+            or layer.sliding_window_size != -1
+            or layer.tp_q_head_num != 16
+            or layer.tp_k_head_num != 2
+            or layer.head_dim != 512
+            or layer.attn_type == AttentionType.ENCODER_ONLY
+            or sinks is not None
+            or num_tokens == 0
+            or packed_buf.dtype != torch.bfloat16
+            or packed_buf.ndim != 3
+            or packed_buf.shape[1] != 2
+            or packed_buf.shape[2] != 640
+            or not packed_buf.is_contiguous()
+            or is_cp_v2_active(forward_batch)
+        ):
+            return 0
+        meta = self.forward_metadata
+        if (
+            meta is None
+            or meta.is_ragged_verify
+            or meta.cache_seqlens_int32 is None
+        ):
+            return 0
+        _, bmm2_scale = self._get_bmm_scales(layer, 1.0)
+        if bmm2_scale != 1.0:
+            return 0
+        bs = meta.cache_seqlens_int32.shape[0]
+        if bs <= 0:
+            return 0
+        if forward_batch.forward_mode.is_decode_or_idle():
+            return 1 if num_tokens == bs else 0
+        if forward_batch.forward_mode.is_target_verify():
+            q_len = int(meta.max_seq_len_q)
+            if 1 <= q_len <= 16 and num_tokens == bs * q_len:
+                return q_len
+        return 0
+
+    def forward_gemma4_design_c_mla(
+        self,
+        q_latent: torch.Tensor,
+        q_rope: torch.Tensor,
+        packed_buf: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        q_len_per_req: int,
+    ) -> torch.Tensor:
+        from sglang.kernels.ops.attention.gemma4_design_c_mla import (
+            gemma4_design_c_mla_forward,
+        )
+
+        page_table = self._get_layer_page_table(layer, forward_batch)
+        bmm1_scale, _ = self._get_bmm_scales(layer, 1.0)
+        o = gemma4_design_c_mla_forward(
+            q_latent=q_latent,
+            q_rope=q_rope,
+            kv640_buf=packed_buf,
+            page_table=page_table,
+            seq_lens=self.forward_metadata.cache_seqlens_int32,
+            workspace=self.workspace_buffer,
+            max_seq_len=self.max_context_len,
+            softmax_scale=float(bmm1_scale),
+            page_size=self.page_size,
+            q_len_per_req=q_len_per_req,
+            gqa_group_size=layer.tp_q_head_num // layer.tp_k_head_num,
+            enable_pdl=True,
+        )
+        return o.view(-1, layer.tp_q_head_num * layer.head_dim)
 
     def forward_decode(
         self,

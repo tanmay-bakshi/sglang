@@ -20,6 +20,8 @@
 #include <sgl_kernel/vec.cuh>
 
 #include <sgl_kernel/distributed/communicator.cuh>
+#include <cuda_fp8.h>
+#include <cmath>
 
 #include <tvm/ffi/extra/stl.h>
 
@@ -647,6 +649,767 @@ template <typename T, uint32_t kWorldSize, bool kUsePDL>
 tvm::ffi::Tensor custom_all_reduce(
     CommunicatorRef comm, tvm::ffi::Tensor input, std::string algo, std::variant<tvm::ffi::TensorView, bool> pull_arg) {
   return AllReduceKernel<T, kWorldSize, kUsePDL>::run(comm, input, algo, pull_arg);
+}
+
+
+// ============================================================================
+// Tier-3 Fused Blackwell NVLink P2P AllReduce + Gemma 4 Layer Epilogue Kernels
+// ============================================================================
+// Specialized for hidden_size = 5376 = 336 * 16 (exact 336 NVFP4 scale blocks).
+// Uses 352 threads/block (11 warps; threads 0..335 each own 16 contiguous BF16
+// elements = 2 x 16B vectors = 1 exact NVFP4 16-value block in registers).
+// Launches gridDim.x = comm.num_push_blocks so push_counter[blockIdx.x] stays
+// 100% phase-synchronized with regular AllReducePushImpl::forward_1shot.
+
+constexpr uint32_t kGemma4Hidden = 5376;
+constexpr uint32_t kGemma4ActiveThreads = 336;  // 5376 / 16
+constexpr uint32_t kGemma4BlockThreads = 352;   // 11 warps
+constexpr uint32_t kGemma4VecsPerRow = 672;     // 5376 / 8 (16B = 8 bf16)
+constexpr uint32_t kGemma4Warps = 11;
+
+SGL_DEVICE float rcp_approx_ftz(float x) {
+  float r;
+  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+  return r;
+}
+
+SGL_DEVICE uint8_t cvt_e2m1x2_f32(float lo, float hi) {
+  uint32_t out;
+  asm("{ .reg .b8 c; cvt.rn.satfinite.e2m1x2.f32 c, %2, %1; mov.b32 %0, {c, c, c, c}; }"
+      : "=r"(out)
+      : "f"(lo), "f"(hi));
+  return static_cast<uint8_t>(out & 0xffu);
+}
+
+SGL_DEVICE void unpack_e2m1x2_f32(uint8_t byte, float& lo, float& hi) {
+  const uint32_t mag = byte & 0x77u;
+  const uint32_t nz = ((mag << 1) | (mag << 2) | (mag << 3)) & 0x88u;
+  const uint32_t can = byte & (0x77u | nz);
+  const uint32_t word = can | (can << 8) | (can << 16) | (can << 24);
+  asm("{ .reg .b8 b0,b1,b2,b3; .reg .b16 h0,h1; .reg .b32 h;"
+      " mov.b32 {b0,b1,b2,b3}, %2; cvt.rn.f16x2.e2m1x2 h, b0;"
+      " mov.b32 {h0,h1}, h; cvt.f32.f16 %0, h0; cvt.f32.f16 %1, h1; }"
+      : "=f"(lo), "=f"(hi)
+      : "r"(word));
+}
+
+SGL_DEVICE uint8_t cvt_fp32_to_e4m3_u8(float x) {
+  return static_cast<uint8_t>(__nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3));
+}
+
+SGL_DEVICE float cvt_e4m3_u8_to_fp32(uint8_t u) {
+  const __half_raw hr = __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(u), __NV_E4M3);
+  return __half2float(__half(hr));
+}
+
+SGL_DEVICE int64_t dual_fp4_sf_offset_5376(int64_t row, int64_t block) {
+  // Exact match to dual_fp4/kernels.py::_sf_offset(row, block, K=5376)
+  // K // 64 = 84
+  return (row / 128) * (84 * 512) + (block / 4) * 512 + (row % 32) * 16 + ((row % 128) / 32) * 4 + (block % 4);
+}
+
+SGL_DEVICE float block_reduce_sum_352(float val, float* smem) {
+  const uint32_t lane = threadIdx.x & 31u;
+  const uint32_t warp = threadIdx.x >> 5;
+#pragma unroll
+  for (uint32_t off = 16; off > 0; off >>= 1) {
+    val += __shfl_xor_sync(0xffffffffu, val, off);
+  }
+  if (lane == 0) smem[warp] = val;
+  __syncthreads();
+  if (warp == 0) {
+    float v = (lane < kGemma4Warps) ? smem[lane] : 0.0f;
+#pragma unroll
+    for (uint32_t off = 8; off > 0; off >>= 1) {
+      v += __shfl_xor_sync(0xffffffffu, v, off);
+    }
+    if (lane == 0) smem[0] = v;
+  }
+  __syncthreads();
+  return smem[0];
+}
+
+SGL_DEVICE float block_reduce_max_352(float val, float* smem) {
+  const uint32_t lane = threadIdx.x & 31u;
+  const uint32_t warp = threadIdx.x >> 5;
+#pragma unroll
+  for (uint32_t off = 16; off > 0; off >>= 1) {
+    val = fmaxf(val, __shfl_xor_sync(0xffffffffu, val, off));
+  }
+  if (lane == 0) smem[warp] = val;
+  __syncthreads();
+  if (warp == 0) {
+    float v = (lane < kGemma4Warps) ? smem[lane] : 0.0f;
+#pragma unroll
+    for (uint32_t off = 8; off > 0; off >>= 1) {
+      v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
+    }
+    if (lane == 0) smem[0] = v;
+  }
+  __syncthreads();
+  return smem[0];
+}
+
+template <uint32_t kWorldSize>
+struct Gemma4PostAttnDualFP4Params {
+  const bf16_t* __restrict__ input;
+  const bf16_t* __restrict__ residual;
+  bf16_t* __restrict__ residual_out;
+  const bf16_t* __restrict__ post_attn_w;
+  const bf16_t* __restrict__ pre_ff_w;
+  const float* __restrict__ global_scale;
+  const float* __restrict__ global_scale_inv;
+  uint8_t* __restrict__ codes;
+  uint8_t* __restrict__ scales;
+  float* __restrict__ undo;
+  uint32_t num_rows;
+  uint32_t padded_half_rows;  // padded / 2 where padded = ceil_div(2*num_rows, 128)*128
+  uint32_t rank;
+  float eps1;
+  float eps2;
+  uint8_t* push_workspaces[kWorldSize];
+  Counter* push_counter;
+  int64_t push_buffer_stride;
+};
+
+template <uint32_t kWorldSize, bool kUsePDL>
+__global__ void gemma4_post_attn_dual_fp4_kernel(
+    const Gemma4PostAttnDualFP4Params<kWorldSize> __grid_constant__ params) {
+  using T = bf16_t;
+  using T2 = packed_t<T>;
+  using vec_t = device::AlignedVector<T2, 4>;  // 16B = 8 bf16
+
+  __shared__ float smem[16];
+
+  device::PDLWaitPrimary<kUsePDL>();
+  const bool phase = (params.push_counter[blockIdx.x].get() % 2) != 0;
+  const uint32_t tid = threadIdx.x;
+  const bool active = tid < kGemma4ActiveThreads;
+
+  const uint32_t r = params.rank;
+  const int64_t stride_bytes = params.push_buffer_stride;
+  const int64_t phase_stride_bytes = static_cast<int64_t>(phase) * stride_bytes * kWorldSize;
+
+  void* push_buf[kWorldSize];
+  void* poll_buf[kWorldSize];
+#pragma unroll
+  for (uint32_t i = 0; i < kWorldSize; ++i) {
+    push_buf[i] = params.push_workspaces[i] + r * stride_bytes + phase_stride_bytes;
+    poll_buf[i] = params.push_workspaces[r] + i * stride_bytes + phase_stride_bytes;
+  }
+
+  // Pass 1: Push all rows assigned to this block to every peer's symmetric push buffer
+  if (active) {
+    for (uint32_t row = blockIdx.x; row < params.num_rows; row += gridDim.x) {
+      const int64_t vid0 = static_cast<int64_t>(row) * kGemma4VecsPerRow + static_cast<int64_t>(tid) * 2;
+      const int64_t vid1 = vid0 + 1;
+      vec_t v0, v1;
+      ld_global_16B(v0, params.input, vid0);
+      ld_global_16B(v1, params.input, vid1);
+#pragma unroll
+      for (uint32_t j = 0; j < 4; ++j) {
+        clear_pos_zero(v0[j].x);
+        clear_pos_zero(v0[j].y);
+        clear_pos_zero(v1[j].x);
+        clear_pos_zero(v1[j].y);
+      }
+#pragma unroll
+      for (uint32_t i = 0; i < kWorldSize; ++i) {
+        st_relaxed_16B(v0, push_buf[i], vid0);
+        st_relaxed_16B(v1, push_buf[i], vid1);
+      }
+    }
+  }
+
+  // Zero padding rows in scales (rows in [num_rows, padded_half_rows))
+  if (active) {
+    for (uint32_t row = blockIdx.x; row < params.padded_half_rows; row += gridDim.x) {
+      if (row >= params.num_rows) {
+        params.scales[dual_fp4_sf_offset_5376(2LL * row, tid)] = 0;
+        params.scales[dual_fp4_sf_offset_5376(2LL * row + 1, tid)] = 0;
+      }
+    }
+  }
+
+  // Preload weights and global scales into registers once per CTA
+  float w1f[16], w2f[16];
+  if (active) {
+    vec_t w1_0, w1_1, w2_0, w2_1;
+    ld_global_16B(w1_0, params.post_attn_w, static_cast<int64_t>(tid) * 2);
+    ld_global_16B(w1_1, params.post_attn_w, static_cast<int64_t>(tid) * 2 + 1);
+    ld_global_16B(w2_0, params.pre_ff_w, static_cast<int64_t>(tid) * 2);
+    ld_global_16B(w2_1, params.pre_ff_w, static_cast<int64_t>(tid) * 2 + 1);
+#pragma unroll
+    for (uint32_t j = 0; j < 4; ++j) {
+      const auto [a, b] = device::cast<fp32x2_t>(w1_0[j]);
+      w1f[2 * j] = a;
+      w1f[2 * j + 1] = b;
+      const auto [c, d] = device::cast<fp32x2_t>(w1_1[j]);
+      w1f[8 + 2 * j] = c;
+      w1f[8 + 2 * j + 1] = d;
+      const auto [e, f] = device::cast<fp32x2_t>(w2_0[j]);
+      w2f[2 * j] = e;
+      w2f[2 * j + 1] = f;
+      const auto [g0, g1] = device::cast<fp32x2_t>(w2_1[j]);
+      w2f[8 + 2 * j] = g0;
+      w2f[8 + 2 * j + 1] = g1;
+    }
+  }
+  const float g = *params.global_scale;
+  const float gi = *params.global_scale_inv;
+  const float rcp_6 = rcp_approx_ftz(6.0f);
+  const float rcp_gi = rcp_approx_ftz(gi);
+
+  vec_t pos_zero_vec;
+  {
+    const auto z = get_pos_zero<T>();
+#pragma unroll
+    for (uint32_t j = 0; j < 4; ++j) {
+      pos_zero_vec[j].x = z;
+      pos_zero_vec[j].y = z;
+    }
+  }
+
+  // Pass 2: Poll local push_buf, reduce, post_attn_norm, residual += normed,
+  //         pre_ff_norm, and exact two-plane dual_fp4 encode in registers.
+  for (uint32_t row = blockIdx.x; row < params.num_rows; row += gridDim.x) {
+    float hf[16];
+    float ss1 = 0.0f;
+    const int64_t vid0 = static_cast<int64_t>(row) * kGemma4VecsPerRow + static_cast<int64_t>(tid) * 2;
+    const int64_t vid1 = vid0 + 1;
+
+    if (active) {
+      vec_t p0[kWorldSize], p1[kWorldSize];
+      // Poll vid0
+      do {
+        bool has_zero = false;
+#pragma unroll
+        for (uint32_t i = 0; i < kWorldSize; ++i) {
+          ld_relaxed_16B(p0[i], poll_buf[i], vid0);
+        }
+#pragma unroll
+        for (uint32_t i = 0; i < kWorldSize; ++i) {
+#pragma unroll
+          for (uint32_t j = 0; j < 4; ++j) {
+            has_zero |= is_pos_zero(p0[i][j].x);
+            has_zero |= is_pos_zero(p0[i][j].y);
+          }
+        }
+        if (!has_zero) break;
+      } while (true);
+
+      // Poll vid1
+      do {
+        bool has_zero = false;
+#pragma unroll
+        for (uint32_t i = 0; i < kWorldSize; ++i) {
+          ld_relaxed_16B(p1[i], poll_buf[i], vid1);
+        }
+#pragma unroll
+        for (uint32_t i = 0; i < kWorldSize; ++i) {
+#pragma unroll
+          for (uint32_t j = 0; j < 4; ++j) {
+            has_zero |= is_pos_zero(p1[i][j].x);
+            has_zero |= is_pos_zero(p1[i][j].y);
+          }
+        }
+        if (!has_zero) break;
+      } while (true);
+
+      const vec_t red0 = reduce(p0);
+      const vec_t red1 = reduce(p1);
+#pragma unroll
+      for (uint32_t i = 0; i < kWorldSize; ++i) {
+        st_global_16B(pos_zero_vec, poll_buf[i], vid0);
+        st_global_16B(pos_zero_vec, poll_buf[i], vid1);
+      }
+#pragma unroll
+      for (uint32_t j = 0; j < 4; ++j) {
+        const auto [a, b] = device::cast<fp32x2_t>(red0[j]);
+        hf[2 * j] = a;
+        hf[2 * j + 1] = b;
+        ss1 = fmaf(a, a, fmaf(b, b, ss1));
+        const auto [c, d] = device::cast<fp32x2_t>(red1[j]);
+        hf[8 + 2 * j] = c;
+        hf[8 + 2 * j + 1] = d;
+        ss1 = fmaf(c, c, fmaf(d, d, ss1));
+      }
+    }
+
+    const float total_ss1 = block_reduce_sum_352(ss1, smem);
+    const float inv_rms1 = rsqrtf(total_ss1 * (1.0f / static_cast<float>(kGemma4Hidden)) + params.eps1);
+
+    float rf[16];
+    float ss2 = 0.0f;
+    if (active) {
+      vec_t res0, res1;
+      ld_global_16B(res0, params.residual, vid0);
+      ld_global_16B(res1, params.residual, vid1);
+      vec_t new_res0, new_res1;
+#pragma unroll
+      for (uint32_t j = 0; j < 4; ++j) {
+        const auto [ra, rb] = device::cast<fp32x2_t>(res0[j]);
+        const T2 n0 = device::cast<T2>(fp32x2_t{hf[2 * j] * inv_rms1 * w1f[2 * j],
+                                                hf[2 * j + 1] * inv_rms1 * w1f[2 * j + 1]});
+        const auto [na, nb] = device::cast<fp32x2_t>(n0);
+        const T2 r0_bf = device::cast<T2>(fp32x2_t{ra + na, rb + nb});
+        new_res0[j] = r0_bf;
+        const auto [r0a, r0b] = device::cast<fp32x2_t>(r0_bf);
+        rf[2 * j] = r0a;
+        rf[2 * j + 1] = r0b;
+        ss2 = fmaf(r0a, r0a, fmaf(r0b, r0b, ss2));
+
+        const auto [rc, rd] = device::cast<fp32x2_t>(res1[j]);
+        const T2 n1 = device::cast<T2>(fp32x2_t{hf[8 + 2 * j] * inv_rms1 * w1f[8 + 2 * j],
+                                                hf[8 + 2 * j + 1] * inv_rms1 * w1f[8 + 2 * j + 1]});
+        const auto [nc, nd] = device::cast<fp32x2_t>(n1);
+        const T2 r1_bf = device::cast<T2>(fp32x2_t{rc + nc, rd + nd});
+        new_res1[j] = r1_bf;
+        const auto [r1a, r1b] = device::cast<fp32x2_t>(r1_bf);
+        rf[8 + 2 * j] = r1a;
+        rf[8 + 2 * j + 1] = r1b;
+        ss2 = fmaf(r1a, r1a, fmaf(r1b, r1b, ss2));
+      }
+      st_global_16B(new_res0, params.residual_out, vid0);
+      st_global_16B(new_res1, params.residual_out, vid1);
+    }
+
+    const float total_ss2 = block_reduce_sum_352(ss2, smem);
+    const float inv_rms2 = rsqrtf(total_ss2 * (1.0f / static_cast<float>(kGemma4Hidden)) + params.eps2);
+
+    // Pre-FF norm + Plane 1 encode + residual computation
+    float rem[16];
+    float local_rpeak = 0.0f;
+    if (active) {
+      float xf[16];
+      float peak0 = 0.0f;
+#pragma unroll
+      for (uint32_t j = 0; j < 4; ++j) {
+        const T2 x0_bf = device::cast<T2>(fp32x2_t{rf[2 * j] * inv_rms2 * w2f[2 * j],
+                                                   rf[2 * j + 1] * inv_rms2 * w2f[2 * j + 1]});
+        const auto [xa, xb] = device::cast<fp32x2_t>(x0_bf);
+        xf[2 * j] = xa;
+        xf[2 * j + 1] = xb;
+        peak0 = fmaxf(peak0, fmaxf(fabsf(xa), fabsf(xb)));
+
+        const T2 x1_bf = device::cast<T2>(fp32x2_t{rf[8 + 2 * j] * inv_rms2 * w2f[8 + 2 * j],
+                                                   rf[8 + 2 * j + 1] * inv_rms2 * w2f[8 + 2 * j + 1]});
+        const auto [xc, xd] = device::cast<fp32x2_t>(x1_bf);
+        xf[8 + 2 * j] = xc;
+        xf[8 + 2 * j + 1] = xd;
+        peak0 = fmaxf(peak0, fmaxf(fabsf(xc), fabsf(xd)));
+      }
+
+      const uint8_t s0_u8 = cvt_fp32_to_e4m3_u8(gi * (peak0 * rcp_6));
+      const float s0_f = cvt_e4m3_u8_to_fp32(s0_u8);
+      const float norm0 = (s0_f == 0.0f) ? 0.0f : rcp_approx_ftz(s0_f * rcp_gi);
+
+      uint8_t c0[8];
+#pragma unroll
+      for (uint32_t p = 0; p < 8; ++p) {
+        c0[p] = cvt_e2m1x2_f32(xf[2 * p] * norm0, xf[2 * p + 1] * norm0);
+      }
+      uint64_t code0;
+      memcpy(&code0, c0, 8);
+      *reinterpret_cast<uint64_t*>(params.codes + (2LL * row) * (kGemma4Hidden / 2) + static_cast<int64_t>(tid) * 8) =
+          code0;
+      params.scales[dual_fp4_sf_offset_5376(2LL * row, tid)] = s0_u8;
+
+      const float q_scale = s0_f * g;
+#pragma unroll
+      for (uint32_t p = 0; p < 8; ++p) {
+        float u0, u1;
+        unpack_e2m1x2_f32(c0[p], u0, u1);
+        const float r0 = xf[2 * p] - (u0 * s0_f) * g;
+        const float r1 = xf[2 * p + 1] - (u1 * s0_f) * g;
+        rem[2 * p] = r0;
+        rem[2 * p + 1] = r1;
+        local_rpeak = fmaxf(local_rpeak, fmaxf(fabsf(r0), fabsf(r1)));
+      }
+      (void)q_scale;
+    }
+
+    const float row_peak = block_reduce_max_352(local_rpeak, smem);
+    float exponent = 0.0f;
+    if (row_peak > 0.0f) {
+      const float ratio = (1536.0f * g) / row_peak;
+      exponent = fmaxf(-64.0f, fminf(64.0f, floorf(log2f(ratio))));
+    }
+    if (tid == 0) {
+      params.undo[row] = exp2f(-exponent);
+    }
+
+    if (active) {
+      const float boost = exp2f(exponent);
+      float peak1 = 0.0f;
+#pragma unroll
+      for (uint32_t k = 0; k < 16; ++k) {
+        rem[k] *= boost;
+        peak1 = fmaxf(peak1, fabsf(rem[k]));
+      }
+      const uint8_t s1_u8 = cvt_fp32_to_e4m3_u8(gi * (peak1 * rcp_6));
+      const float s1_f = cvt_e4m3_u8_to_fp32(s1_u8);
+      const float norm1 = (s1_f == 0.0f) ? 0.0f : rcp_approx_ftz(s1_f * rcp_gi);
+
+      uint8_t c1[8];
+#pragma unroll
+      for (uint32_t p = 0; p < 8; ++p) {
+        c1[p] = cvt_e2m1x2_f32(rem[2 * p] * norm1, rem[2 * p + 1] * norm1);
+      }
+      uint64_t code1;
+      memcpy(&code1, c1, 8);
+      *reinterpret_cast<uint64_t*>(params.codes + (2LL * row + 1) * (kGemma4Hidden / 2) +
+                                   static_cast<int64_t>(tid) * 8) = code1;
+      params.scales[dual_fp4_sf_offset_5376(2LL * row + 1, tid)] = s1_u8;
+    }
+  }
+
+  device::PDLTriggerSecondary<kUsePDL>();
+  __syncthreads();
+  if (tid == 0) {
+    params.push_counter[blockIdx.x].inc(1);
+  }
+}
+
+template <uint32_t kWorldSize>
+struct Gemma4PostMlpParams {
+  const void* __restrict__ input;  // bf16 [M, 5376] when split_k == 1, or fp32 [split_k, M, 5376] when split_k > 1
+  const bf16_t* __restrict__ residual;
+  const bf16_t* __restrict__ post_ff_w;
+  const void* __restrict__ layer_scalar;
+  const bf16_t* __restrict__ next_in_w;
+  bf16_t* __restrict__ residual_out;
+  bf16_t* __restrict__ next_normed_out;
+  uint32_t num_rows;
+  uint32_t split_k;
+  uint32_t rank;
+  bool scalar_is_fp32;
+  float eps_post;
+  float eps_next;
+  uint8_t* push_workspaces[kWorldSize];
+  Counter* push_counter;
+  int64_t push_buffer_stride;
+};
+
+template <uint32_t kWorldSize, bool kUsePDL>
+__global__ void gemma4_post_mlp_kernel(
+    const Gemma4PostMlpParams<kWorldSize> __grid_constant__ params) {
+  using T = bf16_t;
+  using T2 = packed_t<T>;
+  using vec_t = device::AlignedVector<T2, 4>;  // 16B = 8 bf16
+
+  __shared__ float smem[16];
+
+  device::PDLWaitPrimary<kUsePDL>();
+  const bool phase = (params.push_counter[blockIdx.x].get() % 2) != 0;
+  const uint32_t tid = threadIdx.x;
+  const bool active = tid < kGemma4ActiveThreads;
+
+  const uint32_t r = params.rank;
+  const int64_t stride_bytes = params.push_buffer_stride;
+  const int64_t phase_stride_bytes = static_cast<int64_t>(phase) * stride_bytes * kWorldSize;
+
+  void* push_buf[kWorldSize];
+  void* poll_buf[kWorldSize];
+#pragma unroll
+  for (uint32_t i = 0; i < kWorldSize; ++i) {
+    push_buf[i] = params.push_workspaces[i] + r * stride_bytes + phase_stride_bytes;
+    poll_buf[i] = params.push_workspaces[r] + i * stride_bytes + phase_stride_bytes;
+  }
+
+  // Pass 1: Push all rows assigned to this block (optionally reducing split_k FP32 partials in registers first)
+  if (active) {
+    const int64_t split_stride_elems = static_cast<int64_t>(params.num_rows) * kGemma4Hidden;
+    for (uint32_t row = blockIdx.x; row < params.num_rows; row += gridDim.x) {
+      const int64_t vid0 = static_cast<int64_t>(row) * kGemma4VecsPerRow + static_cast<int64_t>(tid) * 2;
+      const int64_t vid1 = vid0 + 1;
+      vec_t v0, v1;
+      if (params.split_k == 1u) {
+        ld_global_16B(v0, params.input, vid0);
+        ld_global_16B(v1, params.input, vid1);
+      } else {
+        float acc[16];
+#pragma unroll
+        for (uint32_t k = 0; k < 16; ++k) acc[k] = 0.0f;
+        const float* base_f = static_cast<const float*>(params.input) +
+                              static_cast<int64_t>(row) * kGemma4Hidden + static_cast<int64_t>(tid) * 16;
+        for (uint32_t s = 0; s < params.split_k; ++s) {
+          const float* p = base_f + static_cast<int64_t>(s) * split_stride_elems;
+          const float4 q0 = *reinterpret_cast<const float4*>(p);
+          const float4 q1 = *reinterpret_cast<const float4*>(p + 4);
+          const float4 q2 = *reinterpret_cast<const float4*>(p + 8);
+          const float4 q3 = *reinterpret_cast<const float4*>(p + 12);
+          acc[0] += q0.x; acc[1] += q0.y; acc[2] += q0.z; acc[3] += q0.w;
+          acc[4] += q1.x; acc[5] += q1.y; acc[6] += q1.z; acc[7] += q1.w;
+          acc[8] += q2.x; acc[9] += q2.y; acc[10] += q2.z; acc[11] += q2.w;
+          acc[12] += q3.x; acc[13] += q3.y; acc[14] += q3.z; acc[15] += q3.w;
+        }
+#pragma unroll
+        for (uint32_t j = 0; j < 4; ++j) {
+          v0[j] = device::cast<T2>(fp32x2_t{acc[2 * j], acc[2 * j + 1]});
+          v1[j] = device::cast<T2>(fp32x2_t{acc[8 + 2 * j], acc[8 + 2 * j + 1]});
+        }
+      }
+#pragma unroll
+      for (uint32_t j = 0; j < 4; ++j) {
+        clear_pos_zero(v0[j].x);
+        clear_pos_zero(v0[j].y);
+        clear_pos_zero(v1[j].x);
+        clear_pos_zero(v1[j].y);
+      }
+#pragma unroll
+      for (uint32_t i = 0; i < kWorldSize; ++i) {
+        st_relaxed_16B(v0, push_buf[i], vid0);
+        st_relaxed_16B(v1, push_buf[i], vid1);
+      }
+    }
+  }
+
+  // Preload weights and layer scalar
+  float w_post[16], w_next[16];
+  if (active) {
+    vec_t wp0, wp1, wn0, wn1;
+    ld_global_16B(wp0, params.post_ff_w, static_cast<int64_t>(tid) * 2);
+    ld_global_16B(wp1, params.post_ff_w, static_cast<int64_t>(tid) * 2 + 1);
+    ld_global_16B(wn0, params.next_in_w, static_cast<int64_t>(tid) * 2);
+    ld_global_16B(wn1, params.next_in_w, static_cast<int64_t>(tid) * 2 + 1);
+#pragma unroll
+    for (uint32_t j = 0; j < 4; ++j) {
+      const auto [a, b] = device::cast<fp32x2_t>(wp0[j]);
+      w_post[2 * j] = a; w_post[2 * j + 1] = b;
+      const auto [c, d] = device::cast<fp32x2_t>(wp1[j]);
+      w_post[8 + 2 * j] = c; w_post[8 + 2 * j + 1] = d;
+      const auto [e, f] = device::cast<fp32x2_t>(wn0[j]);
+      w_next[2 * j] = e; w_next[2 * j + 1] = f;
+      const auto [g0, g1] = device::cast<fp32x2_t>(wn1[j]);
+      w_next[8 + 2 * j] = g0; w_next[8 + 2 * j + 1] = g1;
+    }
+  }
+  const float scalar = params.scalar_is_fp32
+                           ? *static_cast<const float*>(params.layer_scalar)
+                           : __bfloat162float(*static_cast<const __nv_bfloat16*>(params.layer_scalar));
+
+  vec_t pos_zero_vec;
+  {
+    const auto z = get_pos_zero<T>();
+#pragma unroll
+    for (uint32_t j = 0; j < 4; ++j) {
+      pos_zero_vec[j].x = z;
+      pos_zero_vec[j].y = z;
+    }
+  }
+
+  for (uint32_t row = blockIdx.x; row < params.num_rows; row += gridDim.x) {
+    float hf[16];
+    float ss1 = 0.0f;
+    const int64_t vid0 = static_cast<int64_t>(row) * kGemma4VecsPerRow + static_cast<int64_t>(tid) * 2;
+    const int64_t vid1 = vid0 + 1;
+
+    if (active) {
+      vec_t p0[kWorldSize], p1[kWorldSize];
+      do {
+        bool has_zero = false;
+#pragma unroll
+        for (uint32_t i = 0; i < kWorldSize; ++i) ld_relaxed_16B(p0[i], poll_buf[i], vid0);
+#pragma unroll
+        for (uint32_t i = 0; i < kWorldSize; ++i) {
+#pragma unroll
+          for (uint32_t j = 0; j < 4; ++j) {
+            has_zero |= is_pos_zero(p0[i][j].x);
+            has_zero |= is_pos_zero(p0[i][j].y);
+          }
+        }
+        if (!has_zero) break;
+      } while (true);
+
+      do {
+        bool has_zero = false;
+#pragma unroll
+        for (uint32_t i = 0; i < kWorldSize; ++i) ld_relaxed_16B(p1[i], poll_buf[i], vid1);
+#pragma unroll
+        for (uint32_t i = 0; i < kWorldSize; ++i) {
+#pragma unroll
+          for (uint32_t j = 0; j < 4; ++j) {
+            has_zero |= is_pos_zero(p1[i][j].x);
+            has_zero |= is_pos_zero(p1[i][j].y);
+          }
+        }
+        if (!has_zero) break;
+      } while (true);
+
+      const vec_t red0 = reduce(p0);
+      const vec_t red1 = reduce(p1);
+#pragma unroll
+      for (uint32_t i = 0; i < kWorldSize; ++i) {
+        st_global_16B(pos_zero_vec, poll_buf[i], vid0);
+        st_global_16B(pos_zero_vec, poll_buf[i], vid1);
+      }
+#pragma unroll
+      for (uint32_t j = 0; j < 4; ++j) {
+        const auto [a, b] = device::cast<fp32x2_t>(red0[j]);
+        hf[2 * j] = a; hf[2 * j + 1] = b;
+        ss1 = fmaf(a, a, fmaf(b, b, ss1));
+        const auto [c, d] = device::cast<fp32x2_t>(red1[j]);
+        hf[8 + 2 * j] = c; hf[8 + 2 * j + 1] = d;
+        ss1 = fmaf(c, c, fmaf(d, d, ss1));
+      }
+    }
+
+    const float total_ss1 = block_reduce_sum_352(ss1, smem);
+    const float inv_rms1 = rsqrtf(total_ss1 * (1.0f / static_cast<float>(kGemma4Hidden)) + params.eps_post);
+
+    float out_f[16];
+    float ss2 = 0.0f;
+    if (active) {
+      vec_t res0, res1;
+      ld_global_16B(res0, params.residual, vid0);
+      ld_global_16B(res1, params.residual, vid1);
+      vec_t out_bf0, out_bf1;
+#pragma unroll
+      for (uint32_t j = 0; j < 4; ++j) {
+        const auto [ra, rb] = device::cast<fp32x2_t>(res0[j]);
+        const float o0 = (hf[2 * j] * inv_rms1 * w_post[2 * j] + ra) * scalar;
+        const float o1 = (hf[2 * j + 1] * inv_rms1 * w_post[2 * j + 1] + rb) * scalar;
+        const T2 b0 = device::cast<T2>(fp32x2_t{o0, o1});
+        out_bf0[j] = b0;
+        const auto [oa, ob] = device::cast<fp32x2_t>(b0);
+        out_f[2 * j] = oa; out_f[2 * j + 1] = ob;
+        ss2 = fmaf(oa, oa, fmaf(ob, ob, ss2));
+
+        const auto [rc, rd] = device::cast<fp32x2_t>(res1[j]);
+        const float o2 = (hf[8 + 2 * j] * inv_rms1 * w_post[8 + 2 * j] + rc) * scalar;
+        const float o3 = (hf[8 + 2 * j + 1] * inv_rms1 * w_post[8 + 2 * j + 1] + rd) * scalar;
+        const T2 b1 = device::cast<T2>(fp32x2_t{o2, o3});
+        out_bf1[j] = b1;
+        const auto [oc, od] = device::cast<fp32x2_t>(b1);
+        out_f[8 + 2 * j] = oc; out_f[8 + 2 * j + 1] = od;
+        ss2 = fmaf(oc, oc, fmaf(od, od, ss2));
+      }
+      st_global_16B(out_bf0, params.residual_out, vid0);
+      st_global_16B(out_bf1, params.residual_out, vid1);
+    }
+
+    const float total_ss2 = block_reduce_sum_352(ss2, smem);
+    const float inv_rms2 = rsqrtf(total_ss2 * (1.0f / static_cast<float>(kGemma4Hidden)) + params.eps_next);
+
+    if (active) {
+      vec_t n0, n1;
+#pragma unroll
+      for (uint32_t j = 0; j < 4; ++j) {
+        n0[j] = device::cast<T2>(fp32x2_t{out_f[2 * j] * inv_rms2 * w_next[2 * j],
+                                          out_f[2 * j + 1] * inv_rms2 * w_next[2 * j + 1]});
+        n1[j] = device::cast<T2>(fp32x2_t{out_f[8 + 2 * j] * inv_rms2 * w_next[8 + 2 * j],
+                                          out_f[8 + 2 * j + 1] * inv_rms2 * w_next[8 + 2 * j + 1]});
+      }
+      st_global_16B(n0, params.next_normed_out, vid0);
+      st_global_16B(n1, params.next_normed_out, vid1);
+    }
+  }
+
+  device::PDLTriggerSecondary<kUsePDL>();
+  __syncthreads();
+  if (tid == 0) {
+    params.push_counter[blockIdx.x].inc(1);
+  }
+}
+
+template <typename T, uint32_t kWorldSize, bool kUsePDL>
+void custom_all_reduce_post_attn_gemma4_dual_fp4(
+    CommunicatorRef comm,
+    tvm::ffi::TensorView input,
+    tvm::ffi::TensorView residual,
+    tvm::ffi::TensorView post_attn_w,
+    tvm::ffi::TensorView pre_ff_w,
+    tvm::ffi::TensorView global_scale,
+    tvm::ffi::TensorView global_scale_inv,
+    tvm::ffi::TensorView residual_out,
+    tvm::ffi::TensorView codes,
+    tvm::ffi::TensorView scales,
+    tvm::ffi::TensorView undo,
+    double eps1,
+    double eps2) {
+  static_assert(std::is_same_v<T, bf16_t>, "Gemma4 fused post-attn AR requires bf16");
+  using namespace host;
+  const auto& data = *comm.get();
+  RuntimeCheck(data.world_size == kWorldSize, "Communicator world size mismatch");
+  const uint32_t num_rows = static_cast<uint32_t>(input.size(0));
+  if (num_rows == 0) return;
+  RuntimeCheck(input.size(1) == kGemma4Hidden, "Expected hidden=5376");
+  const int64_t nbytes = static_cast<int64_t>(num_rows) * kGemma4Hidden * sizeof(bf16_t);
+  RuntimeCheck(nbytes <= data.push_bytes, "Input bytes exceed push workspace size");
+  const uint32_t padded_half_rows = static_cast<uint32_t>(scales.size(0) / 2);
+
+  Gemma4PostAttnDualFP4Params<kWorldSize> params{};
+  params.input = static_cast<const bf16_t*>(input.data_ptr());
+  params.residual = static_cast<const bf16_t*>(residual.data_ptr());
+  params.residual_out = static_cast<bf16_t*>(residual_out.data_ptr());
+  params.post_attn_w = static_cast<const bf16_t*>(post_attn_w.data_ptr());
+  params.pre_ff_w = static_cast<const bf16_t*>(pre_ff_w.data_ptr());
+  params.global_scale = static_cast<const float*>(global_scale.data_ptr());
+  params.global_scale_inv = static_cast<const float*>(global_scale_inv.data_ptr());
+  params.codes = static_cast<uint8_t*>(codes.data_ptr());
+  params.scales = static_cast<uint8_t*>(scales.data_ptr());
+  params.undo = static_cast<float*>(undo.data_ptr());
+  params.num_rows = num_rows;
+  params.padded_half_rows = padded_half_rows;
+  params.rank = data.rank;
+  params.eps1 = static_cast<float>(eps1);
+  params.eps2 = static_cast<float>(eps2);
+  params.push_counter = data.push_counter;
+  params.push_buffer_stride = data.push_bytes;
+  for (uint32_t i = 0; i < kWorldSize; ++i) {
+    params.push_workspaces[i] = data.push_workspaces[i];
+  }
+  const auto stream = LaunchKernel::resolve_device(input.device());
+  LaunchKernel(data.num_push_blocks, kGemma4BlockThreads, stream)
+      .enable_pdl(kUsePDL)(gemma4_post_attn_dual_fp4_kernel<kWorldSize, kUsePDL>, params);
+}
+
+template <typename T, uint32_t kWorldSize, bool kUsePDL>
+void custom_all_reduce_post_mlp_gemma4(
+    CommunicatorRef comm,
+    tvm::ffi::TensorView input,
+    tvm::ffi::TensorView residual,
+    tvm::ffi::TensorView post_ff_w,
+    tvm::ffi::TensorView layer_scalar,
+    tvm::ffi::TensorView next_in_w,
+    tvm::ffi::TensorView residual_out,
+    tvm::ffi::TensorView next_normed_out,
+    int64_t split_k,
+    double eps_post,
+    double eps_next) {
+  static_assert(std::is_same_v<T, bf16_t>, "Gemma4 fused post-mlp AR requires bf16");
+  using namespace host;
+  const auto& data = *comm.get();
+  RuntimeCheck(data.world_size == kWorldSize, "Communicator world size mismatch");
+  const uint32_t num_rows = static_cast<uint32_t>(residual.size(0));
+  if (num_rows == 0) return;
+  RuntimeCheck(residual.size(1) == kGemma4Hidden, "Expected hidden=5376");
+  const int64_t nbytes = static_cast<int64_t>(num_rows) * kGemma4Hidden * sizeof(bf16_t);
+  RuntimeCheck(nbytes <= data.push_bytes, "Input bytes exceed push workspace size");
+
+  Gemma4PostMlpParams<kWorldSize> params{};
+  params.input = input.data_ptr();
+  params.residual = static_cast<const bf16_t*>(residual.data_ptr());
+  params.post_ff_w = static_cast<const bf16_t*>(post_ff_w.data_ptr());
+  params.layer_scalar = layer_scalar.data_ptr();
+  params.next_in_w = static_cast<const bf16_t*>(next_in_w.data_ptr());
+  params.residual_out = static_cast<bf16_t*>(residual_out.data_ptr());
+  params.next_normed_out = static_cast<bf16_t*>(next_normed_out.data_ptr());
+  params.num_rows = num_rows;
+  params.split_k = static_cast<uint32_t>(split_k);
+  params.rank = data.rank;
+  params.scalar_is_fp32 = (layer_scalar.dtype().code == kDLFloat && layer_scalar.dtype().bits == 32);
+  params.eps_post = static_cast<float>(eps_post);
+  params.eps_next = static_cast<float>(eps_next);
+  params.push_counter = data.push_counter;
+  params.push_buffer_stride = data.push_bytes;
+  for (uint32_t i = 0; i < kWorldSize; ++i) {
+    params.push_workspaces[i] = data.push_workspaces[i];
+  }
+  const auto stream = LaunchKernel::resolve_device(residual.device());
+  LaunchKernel(data.num_push_blocks, kGemma4BlockThreads, stream)
+      .enable_pdl(kUsePDL)(gemma4_post_mlp_kernel<kWorldSize, kUsePDL>, params);
 }
 
 }  // namespace

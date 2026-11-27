@@ -4,7 +4,7 @@ import logging
 
 import torch
 
-from dual_fp4.optimized import pack, project
+from dual_fp4.optimized import pack, project, project_splitk_down
 from sglang.srt.layers.quantization.fp4_utils import get_fp4_gemm_runner_backend
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp4LinearMethod
 
@@ -192,4 +192,15 @@ class TwoPlaneLinearMethod(ModelOptFp4LinearMethod):
             layer.weight,
             layer.weight_scale_interleaved,
             layer.alpha,
+        )
+
+
+    def apply_splitk_down(
+        self,
+        layer: torch.nn.Module,
+        x: PackedActivation,
+    ) -> tuple[torch.Tensor, int]:
+        """Run Split-K=3 down_proj returning (partials_fp32, 3) for M <= 64 or (bf16, 1)."""
+        return project_splitk_down(
+            *x, layer.weight, layer.weight_scale_interleaved, layer.alpha
         )

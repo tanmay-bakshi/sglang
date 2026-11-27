@@ -6,6 +6,7 @@ import torch
 
 from dual_fp4.kernels import project as triton_project
 from dual_fp4.register_project import project_pair
+from dual_fp4.register_splitk import project_pair_splitk
 
 torch.ops.load_library(str(Path(__file__).with_name("dual_fp4_pack.so")))
 
@@ -88,3 +89,33 @@ def project(
     return project_pair(
         codes, scales, undo, weight, weight_scales, alpha, (256, 128), (2, 2)
     )
+
+
+def project_splitk_down(
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    undo: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scales: torch.Tensor,
+    alpha: torch.Tensor,
+) -> tuple[torch.Tensor, int]:
+    """Split-K=3 down_proj (N=5376, K=10752) outputting [3, M, 5376] FP32 partials
+    for M <= 64, reduced inside the fused post-MLP NVLink P2P AllReduce kernel.
+    """
+    rows = undo.numel()
+    if rows == 0 or rows > 64 or weight.shape[0] != 5376 or weight.shape[1] != 5376:
+        return project(codes, scales, undo, weight, weight_scales, alpha), 1
+    if rows <= 16:
+        out = project_pair_splitk(
+            codes, scales, undo, weight, weight_scales, alpha, (256, 32), (2, 1), 3, out_fp32=True
+        )
+        return out, 3
+    if rows <= 32:
+        out = project_pair_splitk(
+            codes, scales, undo, weight, weight_scales, alpha, (256, 64), (2, 1), 3, out_fp32=True
+        )
+        return out, 3
+    out = project_pair_splitk(
+        codes, scales, undo, weight, weight_scales, alpha, (256, 128), (2, 1), 3, out_fp32=True
+    )
+    return out, 3

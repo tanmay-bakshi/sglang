@@ -833,3 +833,179 @@ def gemma4_full_qk_norm_rope_design_c(
         num_warps=4,
     )
     return q_out, k_out, v_out
+
+
+@triton.jit
+def _gemma4_full_design_c_norm_rope_mla_kernel(
+    qkv_ptr,
+    q_norm_w_ptr,
+    cos_sin_ptr,
+    positions_ptr,
+    q_latent_ptr,
+    q_rope_ptr,
+    kv640_ptr,
+    loc_ptr,
+    qkv_stride_m,
+    cos_sin_stride_pos,
+    ql_stride_b,
+    ql_stride_h,
+    qr_stride_b,
+    qr_stride_h,
+    kv640_stride_m,
+    kv640_stride_h,
+    q_size,
+    eps,
+    Q_LEN: tl.constexpr,
+    NUM_Q_HEADS: tl.constexpr,
+    NUM_KV_HEADS: tl.constexpr,
+    GQA: tl.constexpr,
+):
+    """Fused Design-C full-attn Q/K=V RMSNorm + RoPE + direct kv640 HBM scatter
+    + direct MLA-packed Q layout:
+      q_latent[req*NUM_KV_HEADS + kv_h, 0, q_pos*GQA + g_idx, 0:512] = [0_{128} | Q_nope(384)]
+      q_rope  [req*NUM_KV_HEADS + kv_h, 0, q_pos*GQA + g_idx, 0:128] = [Q_rot(128)]
+    """
+    tok = tl.program_id(0)
+    h_idx = tl.program_id(1)
+
+    pos = tl.load(positions_ptr + tok).to(tl.int64)
+    offs_64 = tl.arange(0, 64)
+    offs_128 = tl.arange(0, 128)
+    offs_192 = tl.arange(0, 256)
+    mask_192 = offs_192 < 192
+
+    cs_base = cos_sin_ptr + pos * cos_sin_stride_pos
+    cos_v = tl.load(cs_base + offs_64).to(tl.float32)
+    sin_v = tl.load(cs_base + 256 + offs_64).to(tl.float32)
+
+    if h_idx < NUM_Q_HEADS:
+        base = qkv_ptr + tok * qkv_stride_m + h_idx * 512
+        qa = tl.load(base + offs_64).to(tl.float32)
+        qb = tl.load(base + 64 + offs_192, mask=mask_192, other=0.0).to(tl.float32)
+        qc = tl.load(base + 256 + offs_64).to(tl.float32)
+        qd = tl.load(base + 320 + offs_192, mask=mask_192, other=0.0).to(tl.float32)
+
+        ss = (
+            tl.sum(qa * qa, axis=0)
+            + tl.sum(qb * qb, axis=0)
+            + tl.sum(qc * qc, axis=0)
+            + tl.sum(qd * qd, axis=0)
+        )
+        rrms = tl.rsqrt(ss / 512.0 + eps)
+
+        wa = tl.load(q_norm_w_ptr + offs_64).to(tl.float32)
+        wb = tl.load(q_norm_w_ptr + 64 + offs_192, mask=mask_192, other=0.0).to(tl.float32)
+        wc = tl.load(q_norm_w_ptr + 256 + offs_64).to(tl.float32)
+        wd = tl.load(q_norm_w_ptr + 320 + offs_192, mask=mask_192, other=0.0).to(tl.float32)
+
+        na = (qa * rrms * wa).to(q_latent_ptr.dtype.element_ty).to(tl.float32)
+        nb = (qb * rrms * wb).to(q_latent_ptr.dtype.element_ty)
+        nc = (qc * rrms * wc).to(q_latent_ptr.dtype.element_ty).to(tl.float32)
+        nd = (qd * rrms * wd).to(q_latent_ptr.dtype.element_ty)
+
+        rot_a = (na * cos_v - nc * sin_v).to(q_rope_ptr.dtype.element_ty)
+        rot_c = (nc * cos_v + na * sin_v).to(q_rope_ptr.dtype.element_ty)
+
+        req = tok // Q_LEN
+        q_pos = tok % Q_LEN
+        kv_h = h_idx // GQA
+        g_idx = h_idx % GQA
+        b_eff = req * NUM_KV_HEADS + kv_h
+        h_packed = q_pos * GQA + g_idx
+
+        ql_base = q_latent_ptr + b_eff * ql_stride_b + h_packed * ql_stride_h
+        zeros_128 = tl.zeros((128,), dtype=q_latent_ptr.dtype.element_ty)
+        tl.store(ql_base + offs_128, zeros_128)
+        tl.store(ql_base + 128 + offs_192, nb, mask=mask_192)
+        tl.store(ql_base + 320 + offs_192, nd, mask=mask_192)
+
+        qr_base = q_rope_ptr + b_eff * qr_stride_b + h_packed * qr_stride_h
+        tl.store(qr_base + offs_64, rot_a)
+        tl.store(qr_base + 64 + offs_64, rot_c)
+    else:
+        kv_h = h_idx - NUM_Q_HEADS
+        base = qkv_ptr + tok * qkv_stride_m + q_size + kv_h * 512
+        ka = tl.load(base + offs_64).to(tl.float32)
+        kb = tl.load(base + 64 + offs_192, mask=mask_192, other=0.0).to(tl.float32)
+        kc = tl.load(base + 256 + offs_64).to(tl.float32)
+        kd = tl.load(base + 320 + offs_192, mask=mask_192, other=0.0).to(tl.float32)
+
+        ss = (
+            tl.sum(ka * ka, axis=0)
+            + tl.sum(kb * kb, axis=0)
+            + tl.sum(kc * kc, axis=0)
+            + tl.sum(kd * kd, axis=0)
+        )
+        rrms = tl.rsqrt(ss / 512.0 + eps)
+
+        na_bf = (ka * rrms).to(kv640_ptr.dtype.element_ty)
+        nb_bf = (kb * rrms).to(kv640_ptr.dtype.element_ty)
+        nc_bf = (kc * rrms).to(kv640_ptr.dtype.element_ty)
+        nd_bf = (kd * rrms).to(kv640_ptr.dtype.element_ty)
+
+        na_f = na_bf.to(tl.float32)
+        nc_f = nc_bf.to(tl.float32)
+        kr_a = (na_f * cos_v - nc_f * sin_v).to(kv640_ptr.dtype.element_ty)
+        kr_c = (nc_f * cos_v + na_f * sin_v).to(kv640_ptr.dtype.element_ty)
+
+        slot = tl.load(loc_ptr + tok).to(tl.int64)
+        if slot >= 0:
+            dst = kv640_ptr + slot * kv640_stride_m + kv_h * kv640_stride_h
+            tl.store(dst + offs_64, na_bf)
+            tl.store(dst + 64 + offs_64, nc_bf)
+            tl.store(dst + 128 + offs_192, nb_bf, mask=mask_192)
+            tl.store(dst + 320 + offs_192, nd_bf, mask=mask_192)
+            tl.store(dst + 512 + offs_64, kr_a)
+            tl.store(dst + 576 + offs_64, kr_c)
+
+
+def gemma4_full_qkv_norm_rope_kv640_write_mla(
+    qkv: torch.Tensor,
+    q_norm_weight: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    positions: torch.Tensor,
+    kv640_buf: torch.Tensor,
+    out_cache_loc: torch.Tensor,
+    num_q_heads: int,
+    num_kv_heads: int,
+    q_len_per_req: int,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """One-kernel Design C norm + RoPE + direct kv640 HBM scatter + direct MLA Q packing."""
+    num_tokens = qkv.shape[0]
+    bs = num_tokens // q_len_per_req
+    gqa = num_q_heads // num_kv_heads
+    b_eff = bs * num_kv_heads
+    h_packed = q_len_per_req * gqa
+    q_latent = torch.empty((b_eff, 1, h_packed, 512), dtype=qkv.dtype, device=qkv.device)
+    q_rope = torch.empty((b_eff, 1, h_packed, 128), dtype=qkv.dtype, device=qkv.device)
+    if num_tokens == 0:
+        return q_latent, q_rope
+    q_size = num_q_heads * 512
+    grid = (num_tokens, num_q_heads + num_kv_heads)
+    _gemma4_full_design_c_norm_rope_mla_kernel[grid](
+        qkv,
+        q_norm_weight,
+        cos_sin_cache,
+        positions,
+        q_latent,
+        q_rope,
+        kv640_buf,
+        out_cache_loc,
+        qkv.stride(0),
+        cos_sin_cache.stride(0),
+        q_latent.stride(0),
+        q_latent.stride(2),
+        q_rope.stride(0),
+        q_rope.stride(2),
+        kv640_buf.stride(0),
+        kv640_buf.stride(1),
+        q_size,
+        eps,
+        Q_LEN=q_len_per_req,
+        NUM_Q_HEADS=num_q_heads,
+        NUM_KV_HEADS=num_kv_heads,
+        GQA=gqa,
+        num_warps=4,
+    )
+    return q_latent, q_rope

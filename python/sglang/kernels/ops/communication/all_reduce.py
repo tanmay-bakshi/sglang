@@ -197,3 +197,89 @@ def fused_parallel_qknorm(
     k_dim = k.shape[-1] * world_size
     module = get_fused_parallel_qknorm_module(q.dtype, world_size, q_dim, k_dim)
     module.fused_parallel_qknorm(comm, q, k, q_weight, k_weight, eps)
+
+
+@cache_once
+def get_gemma4_fused_ar_module(world_size: int) -> Module:
+    args = make_cpp_args(torch.bfloat16, world_size, is_arch_support_pdl())
+    return load_jit(
+        "custom_all_reduce_gemma4_fused",
+        *args,
+        cuda_files=["distributed/custom_all_reduce.cuh"],
+        cuda_wrappers=[
+            (
+                "post_attn_dual_fp4",
+                f"custom_all_reduce_post_attn_gemma4_dual_fp4<{args}>",
+            ),
+            (
+                "post_mlp",
+                f"custom_all_reduce_post_mlp_gemma4<{args}>",
+            ),
+        ],
+    )
+
+
+def custom_all_reduce_post_attn_gemma4_dual_fp4(
+    comm: Communicator,
+    input: torch.Tensor,
+    residual: torch.Tensor,
+    post_attn_w: torch.Tensor,
+    pre_ff_w: torch.Tensor,
+    global_scale: torch.Tensor,
+    global_scale_inv: torch.Tensor,
+    eps1: float,
+    eps2: float,
+) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    rows = input.shape[0]
+    padded = ((2 * rows + 127) // 128) * 128
+    residual_out = torch.empty_like(residual)
+    codes = torch.empty((2 * rows, 2688), dtype=torch.uint8, device=input.device)
+    scales = torch.empty((padded, 336), dtype=torch.float8_e4m3fn, device=input.device)
+    undo = torch.empty((rows,), dtype=torch.float32, device=input.device)
+    module = get_gemma4_fused_ar_module(comm.world_size)
+    module.post_attn_dual_fp4(
+        comm,
+        input,
+        residual,
+        post_attn_w,
+        pre_ff_w,
+        global_scale.reshape(1),
+        global_scale_inv.reshape(1),
+        residual_out,
+        codes,
+        scales.view(torch.uint8),
+        undo,
+        eps1,
+        eps2,
+    )
+    return residual_out, (codes, scales, undo)
+
+
+def custom_all_reduce_post_mlp_gemma4(
+    comm: Communicator,
+    input: torch.Tensor,
+    residual: torch.Tensor,
+    post_ff_w: torch.Tensor,
+    layer_scalar: torch.Tensor,
+    next_in_w: torch.Tensor,
+    eps_post: float,
+    eps_next: float,
+    split_k: int = 1,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    residual_out = torch.empty_like(residual)
+    next_normed_out = torch.empty_like(residual)
+    module = get_gemma4_fused_ar_module(comm.world_size)
+    module.post_mlp(
+        comm,
+        input,
+        residual,
+        post_ff_w,
+        layer_scalar,
+        next_in_w,
+        residual_out,
+        next_normed_out,
+        split_k,
+        eps_post,
+        eps_next,
+    )
+    return residual_out, next_normed_out

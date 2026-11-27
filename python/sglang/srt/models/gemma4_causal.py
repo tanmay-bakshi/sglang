@@ -13,6 +13,7 @@
 # ==============================================================================
 
 import logging
+import os
 import re
 from typing import Iterable, List, Optional, Set, Tuple, Union
 
@@ -27,10 +28,16 @@ from transformers import (
 from sglang.kernels.ops.attention.gemma4_qkv_norm_rope import (
     can_use_gemma4_qkv_norm_rope,
     gemma4_qkv_norm_rope,
+    gemma4_qkv_norm_rope_kv_write,
+)
+from sglang.kernels.ops.communication.all_reduce import (
+    custom_all_reduce_post_attn_gemma4_dual_fp4,
+    custom_all_reduce_post_mlp_gemma4,
 )
 from sglang.kernels.ops.layernorm.gemma4_fused_ops import (
     gemma4_full_qk_norm_rope_design_c,
     gemma4_full_qkv_norm_rope_kv640_write,
+    gemma4_full_qkv_norm_rope_kv640_write_mla,
     gemma4_fused_routing,
     gemma_dual_rmsnorm_residual_scalar,
     gemma_qkv_rmsnorm,
@@ -208,13 +215,10 @@ class Gemma4MLP(Gemma3MLP):
         self,
         x: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         forward_batch: ForwardBatch | None = None,
-    ) -> torch.Tensor:
-        """Run both projections with the input representation selected by their quantization method.
-
-        :param x: BF16 or prequantized FP4 MLP input.
-        :param forward_batch: Current model-forward metadata.
-        :returns: BF16 row-parallel MLP output.
-        """
+        skip_all_reduce: bool = False,
+        allow_split_k: bool = False,
+    ):
+        """Run both projections with the input representation selected by their quantization method."""
         gate_up, _ = self.gate_up_proj(x)
         use_fused = (
             self._use_fused_geglu_fp4
@@ -227,6 +231,16 @@ class Gemma4MLP(Gemma3MLP):
                 self.down_proj.two_plane_input_scale,
                 self.down_proj.input_scale_inv,
             )
+            if (
+                allow_split_k
+                and skip_all_reduce
+                and not torch.compiler.is_compiling()
+                and self.down_proj.bias is None
+                and self.down_proj.input_is_parallel
+            ):
+                return self.down_proj.quant_method.apply_splitk_down(
+                    self.down_proj, down_input
+                )
         elif use_fused:
             down_input = gelu_tanh_and_mul_fp4_quant(
                 gate_up,
@@ -234,7 +248,11 @@ class Gemma4MLP(Gemma3MLP):
             )
         else:
             down_input = self.act_fn(gate_up)
-        output, _ = self.down_proj(down_input)
+        output, _ = self.down_proj(
+            down_input, skip_all_reduce=skip_all_reduce, forward_batch=forward_batch
+        )
+        if allow_split_k:
+            return output, 1
         return output
 
 
@@ -570,8 +588,7 @@ class Gemma4Attention(nn.Module):
             is_neox_style=True,
         )
         self._use_fused_qkv_norm_rope = (
-            envs.SGLANG_ENABLE_GEMMA4_QKV_NORM_ROPE_FUSION.get()
-            and get_server_args().enable_fused_qk_norm_rope
+            os.environ.get("SGLANG_ENABLE_GEMMA4_QKV_NORM_ROPE_FUSION", "1") != "0"
             and self.head_dim == 256
             and self.rotary_emb.rotary_dim == self.head_dim
             and self.rotary_emb.is_neox_style
@@ -603,6 +620,7 @@ class Gemma4Attention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        skip_all_reduce: bool = False,
         **kwargs,
     ):
         qkv, _ = self.qkv_proj(hidden_states)
@@ -628,33 +646,69 @@ class Gemma4Attention(nn.Module):
             packed_buf = None
             if (
                 not torch.compiler.is_compiling()
-                and not forward_batch.forward_mode.is_extend()
+                and (
+                    forward_batch.forward_mode.is_decode_or_idle()
+                    or forward_batch.forward_mode.is_target_verify()
+                )
                 and forward_batch.out_cache_loc is not None
             ):
-                from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
+                from sglang.srt.model_executor.forward_context import (
+                    get_attn_backend,
+                    get_token_to_kv_pool,
+                )
 
                 _pool = get_token_to_kv_pool()
                 if _pool is not None and hasattr(_pool, "get_packed_kv_buffer"):
                     packed_buf = _pool.get_packed_kv_buffer(self.attn.layer_id)
             if packed_buf is not None:
-                q = gemma4_full_qkv_norm_rope_kv640_write(
-                    qkv,
-                    self.q_norm.weight.data,
-                    self.rotary_emb.cos_sin_cache,
-                    positions,
-                    packed_buf,
-                    forward_batch.out_cache_loc,
-                    self.num_heads,
-                    self.num_kv_heads,
-                    self.q_norm.eps,
+                _backend = get_attn_backend()
+                _mla_q_len = (
+                    _backend.get_gemma4_design_c_mla_q_len(
+                        self.attn, forward_batch, packed_buf, qkv.shape[0]
+                    )
+                    if hasattr(_backend, "get_gemma4_design_c_mla_q_len")
+                    else 0
                 )
-                attn_output = self.attn(
-                    q,
-                    None,
-                    None,
-                    forward_batch=forward_batch,
-                    save_kv_cache=False,
-                )
+                if _mla_q_len > 0:
+                    q_latent, q_rope = gemma4_full_qkv_norm_rope_kv640_write_mla(
+                        qkv,
+                        self.q_norm.weight.data,
+                        self.rotary_emb.cos_sin_cache,
+                        positions,
+                        packed_buf,
+                        forward_batch.out_cache_loc,
+                        self.num_heads,
+                        self.num_kv_heads,
+                        _mla_q_len,
+                        self.q_norm.eps,
+                    )
+                    attn_output = _backend.forward_gemma4_design_c_mla(
+                        q_latent,
+                        q_rope,
+                        packed_buf,
+                        self.attn,
+                        forward_batch,
+                        _mla_q_len,
+                    )
+                else:
+                    q = gemma4_full_qkv_norm_rope_kv640_write(
+                        qkv,
+                        self.q_norm.weight.data,
+                        self.rotary_emb.cos_sin_cache,
+                        positions,
+                        packed_buf,
+                        forward_batch.out_cache_loc,
+                        self.num_heads,
+                        self.num_kv_heads,
+                        self.q_norm.eps,
+                    )
+                    attn_output = self.attn(
+                        q,
+                        None,
+                        None,
+                        forward_batch=forward_batch,
+                        save_kv_cache=False,
+                    )
             else:
                 q, k, v = gemma4_full_qk_norm_rope_design_c(
                     qkv,
@@ -674,7 +728,7 @@ class Gemma4Attention(nn.Module):
                 )
             if attn_output.dim() == 3:
                 attn_output = attn_output.flatten(-2, -1)
-            output, _ = self.o_proj(attn_output)
+            output, _ = self.o_proj(attn_output, skip_all_reduce=skip_all_reduce, forward_batch=forward_batch)
             return output
         if self.use_qk_proj:
             q, k = qkv.split([self.q_size, self.kv_size], dim=-1)
@@ -724,6 +778,81 @@ class Gemma4Attention(nn.Module):
             and not self.v_norm.with_scale
         )
         if use_fused_qkv_norm_rope:
+            # Pillar 3A-1: Fuse SWA QKV RMSNorm + NeoX RoPE + direct paged KV scatter in 1 PDL CUDA kernel
+            if (
+                not torch.compiler.is_compiling()
+                and (
+                    forward_batch.forward_mode.is_decode_or_idle()
+                    or forward_batch.forward_mode.is_target_verify()
+                )
+                and forward_batch.out_cache_loc is not None
+                and self.sliding_window is not None
+                and self.sliding_window > 0
+                and get_parallel().attn_cp_size == 1
+            ):
+                from sglang.srt.model_executor.forward_context import (
+                    get_attn_backend,
+                    get_token_to_kv_pool,
+                )
+
+                _pool = get_token_to_kv_pool()
+                _backend = get_attn_backend()
+                _meta = getattr(_backend, "forward_metadata", None)
+                _swa_loc = (
+                    getattr(_meta, "swa_out_cache_loc", None)
+                    if getattr(_backend, "use_sliding_window_kv_pool", False)
+                    else forward_batch.out_cache_loc
+                )
+                if (
+                    _pool is not None
+                    and _swa_loc is not None
+                    and not getattr(_pool, "is_quantized_kv_cache", False)
+                ):
+                    _k_buf, _v_buf = _pool.get_kv_buffer(self.attn.layer_id)
+                    if (
+                        _k_buf.dtype == torch.bfloat16
+                        and _v_buf.dtype == torch.bfloat16
+                        and _k_buf.ndim == 3
+                        and _v_buf.ndim == 3
+                        and _k_buf.is_contiguous()
+                        and _v_buf.is_contiguous()
+                        and _k_buf.shape[1] == self.num_kv_heads
+                        and _k_buf.shape[2] == 256
+                        and _swa_loc.dtype == torch.int64
+                        and _swa_loc.is_contiguous()
+                        and _swa_loc.shape[0] == qkv.shape[0]
+                    ):
+                        gemma4_qkv_norm_rope_kv_write(
+                            qkv,
+                            self.q_norm.weight.data,
+                            self.k_norm.weight.data,
+                            self.rotary_emb.cos_sin_cache,
+                            positions,
+                            _k_buf,
+                            _v_buf,
+                            _swa_loc,
+                            self.num_heads,
+                            self.num_kv_heads,
+                            self.q_norm.eps,
+                        )
+                        q_out = qkv[:, : self.q_size].unflatten(
+                            -1, (self.num_heads, self.head_dim)
+                        )
+                        attn_output = self.attn(
+                            q_out,
+                            None,
+                            None,
+                            forward_batch=forward_batch,
+                            save_kv_cache=False,
+                        )
+                        if attn_output.dim() == 3:
+                            attn_output = attn_output.flatten(-2, -1)
+                        output, _ = self.o_proj(
+                            attn_output,
+                            skip_all_reduce=skip_all_reduce,
+                            forward_batch=forward_batch,
+                        )
+                        return output
             gemma4_qkv_norm_rope(
                 qkv,
                 self.q_norm.weight.data,
@@ -828,7 +957,7 @@ class Gemma4Attention(nn.Module):
         )
         if attn_output.dim() == 3:
             attn_output = attn_output.flatten(-2, -1)
-        output, _ = self.o_proj(attn_output)
+        output, _ = self.o_proj(attn_output, skip_all_reduce=skip_all_reduce, forward_batch=forward_batch)
 
         return output
 
@@ -958,29 +1087,111 @@ class Gemma4DecoderLayer(nn.Module):
         self.has_ple = self.hidden_size_per_layer_input > 0
         self.prefix = prefix
 
+    def _can_use_fused_p2p_ar(
+        self,
+        hidden_states: torch.Tensor,
+        next_norm: Optional[nn.Module],
+    ):
+        if (
+            os.environ.get("SGLANG_GEMMA4_FUSED_AR", "1") == "0"
+            or self.has_ple
+            or self.enable_moe_block
+            or not self.mlp._use_two_plane_fp4
+            or self.hidden_size != 5376
+            or next_norm is None
+            or not isinstance(next_norm, RMSNorm)
+            or getattr(next_norm, "cast_x_before_out_mul", False)
+            or getattr(self.post_attention_layernorm, "cast_x_before_out_mul", False)
+            or getattr(self.pre_feedforward_layernorm, "cast_x_before_out_mul", False)
+            or getattr(self.post_feedforward_layernorm, "cast_x_before_out_mul", False)
+            or torch.compiler.is_compiling()
+            or not hidden_states.is_cuda
+            or hidden_states.dtype != torch.bfloat16
+            or hidden_states.dim() != 2
+            or not hidden_states.is_contiguous()
+            or hidden_states.shape[0] == 0
+            or self.self_attn.o_proj.use_dp_attention_reduce
+            or self.mlp.down_proj.use_dp_attention_reduce
+            or self.self_attn.o_proj.bias is not None
+            or self.mlp.down_proj.bias is not None
+        ):
+            return None
+        from sglang.srt.distributed.parallel_state import get_tp_group
+        from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+            CustomAllReduceV2,
+        )
+
+        tp_group = get_tp_group()
+        ca = getattr(tp_group, "ca_comm", None)
+        if (
+            ca is None
+            or ca.disabled
+            or not isinstance(ca, CustomAllReduceV2)
+            or ca.world_size != 2
+        ):
+            return None
+        nbytes = hidden_states.numel() * hidden_states.element_size()
+        if nbytes > ca.config.graph.one_shot_push_threshold:
+            return None
+        return ca
+
     def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         per_layer_input: torch.Tensor,
         forward_batch: ForwardBatch,
+        pre_normed: Optional[torch.Tensor] = None,
+        next_norm: Optional[nn.Module] = None,
         **kwargs,
     ) -> tuple[
-        torch.FloatTensor, Optional[tuple[torch.FloatTensor, torch.FloatTensor]]
+        torch.FloatTensor, Optional[torch.FloatTensor]
     ]:
-        # Gemma4 residual pattern following JAX implementation:
-        # 1. input_norm(x) -> attn -> post_attn_norm -> ADD residual
-        # 2. pre_ff_norm -> mlp -> post_ff_norm -> ADD residual
-        #
-        # Optimization: fuse "post_attn_norm(h) + residual; pre_ff_norm(...)"
-        # into "post_attn_norm(h); pre_ff_norm(h, residual)" using
-        # gemma_fused_add_rmsnorm which computes:
-        #   residual = h + residual (in-place)
-        #   h = gemma_norm(residual)
+        # Pillar 3A-2 + 3B + 3A-3: Fused Blackwell NVLink P2P AllReduce + Norms + Dual-FP4 + Split-K down_proj
+        ca = self._can_use_fused_p2p_ar(hidden_states, next_norm)
+        if ca is not None and not getattr(get_server_args(), "enable_quant_communications", False):
+            residual_in = hidden_states
+            normed_in = pre_normed if pre_normed is not None else self.input_layernorm(hidden_states)
+            attn_local = self.self_attn(
+                positions=positions,
+                hidden_states=normed_in,
+                forward_batch=forward_batch,
+                skip_all_reduce=True,
+            )
+            residual_mid, packed_ff = custom_all_reduce_post_attn_gemma4_dual_fp4(
+                ca.obj,
+                attn_local,
+                residual_in,
+                self.post_attention_layernorm.weight.data,
+                self.pre_feedforward_layernorm.weight.data,
+                self.mlp.gate_up_proj.two_plane_input_scale,
+                self.mlp.gate_up_proj.input_scale_inv,
+                self.post_attention_layernorm.variance_epsilon,
+                self.pre_feedforward_layernorm.variance_epsilon,
+            )
+            mlp_local, split_k = self.mlp(
+                packed_ff,
+                forward_batch,
+                skip_all_reduce=True,
+                allow_split_k=True,
+            )
+            residual_out, next_normed = custom_all_reduce_post_mlp_gemma4(
+                ca.obj,
+                mlp_local,
+                residual_mid,
+                self.post_feedforward_layernorm.weight.data,
+                self.layer_scalar,
+                next_norm.weight.data,
+                self.post_feedforward_layernorm.variance_epsilon,
+                next_norm.variance_epsilon,
+                split_k=split_k,
+            )
+            return residual_out, next_normed
+
         residual = hidden_states
 
         # Apply input layernorm
-        hidden_states = self.input_layernorm(hidden_states)
+        hidden_states = pre_normed if pre_normed is not None else self.input_layernorm(hidden_states)
         hidden_states = self.self_attn(
             positions=positions,
             hidden_states=hidden_states,
@@ -1296,6 +1507,7 @@ class Gemma4TextModel(PreTrainedModel):
         aux_hidden_states = []
         num_layers = self.config.num_hidden_layers
 
+        pre_normed = None
         for layer_idx in range(self.start_layer, self.end_layer):
             if layer_idx in self.layers_to_capture:
                 aux_hidden_states.append(hidden_states)
@@ -1305,16 +1517,22 @@ class Gemma4TextModel(PreTrainedModel):
             else:
                 per_layer_input = None
             layer = self.layers[layer_idx]
+            next_norm = (
+                self.layers[layer_idx + 1].input_layernorm
+                if layer_idx + 1 < self.end_layer
+                else (self.norm if self.pp_group.is_last_rank else None)
+            )
             layer_outputs = layer(
                 positions=positions,
                 hidden_states=hidden_states,
                 per_layer_input=per_layer_input,
                 forward_batch=forward_batch,
+                pre_normed=pre_normed,
+                next_norm=next_norm,
                 **kwargs,
             )
             hidden_states = layer_outputs[0]
-            # Gemma4DecoderLayer.forward always returns (hidden_states, None);
-            # the residual is fused inside the layer, so nothing to thread.
+            pre_normed = layer_outputs[1]
 
         if not self.pp_group.is_last_rank:
             # cuda_graph_runner allocates a fixed PP-proxy schema of
@@ -1337,7 +1555,7 @@ class Gemma4TextModel(PreTrainedModel):
         if num_layers in self.layers_to_capture:
             aux_hidden_states.append(hidden_states)
 
-        hidden_states = self.norm(hidden_states)
+        hidden_states = pre_normed if pre_normed is not None else self.norm(hidden_states)
 
         if len(aux_hidden_states) == 0:
             return hidden_states

@@ -78,7 +78,7 @@ def compile_kernel(tile: tuple[int, int], cluster: tuple[int, int], device: int)
     u = make(cutlass.Float32, (cute.sym_int(),), assumed_align=4)
     sf = cute.runtime.make_ptr(cutlass.Float8E4M3FN, 16, cute.AddressSpace.gmem, 16)
     stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
-    kernel = PairedProjection(16, tile, cluster, True, False)
+    kernel = PairedProjection(16, tile, cluster, True, True)
     return cute.compile(
         kernel.run,
         w,
