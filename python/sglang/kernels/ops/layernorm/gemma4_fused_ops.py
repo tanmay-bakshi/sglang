@@ -599,3 +599,237 @@ def gemma4_fused_routing(
         num_warps=1,
     )
     return topk_weights, topk_ids
+
+
+@triton.jit
+def _gemma4_full_design_c_norm_rope_kernel(
+    qkv_ptr,
+    q_norm_w_ptr,
+    cos_sin_ptr,
+    positions_ptr,
+    q_out_ptr,
+    kv640_ptr,
+    loc_ptr,
+    k_out_ptr,
+    v_out_ptr,
+    qkv_stride_m,
+    cos_sin_stride_pos,
+    q_out_stride_m,
+    q_out_stride_h,
+    kv640_stride_m,
+    kv640_stride_h,
+    k_out_stride_m,
+    k_out_stride_h,
+    v_out_stride_m,
+    v_out_stride_h,
+    q_size,
+    eps,
+    NUM_Q_HEADS: tl.constexpr,
+    NUM_KV_HEADS: tl.constexpr,
+    WRITE_KV640: tl.constexpr,
+):
+    """Fused full-attention Design-C Q/K=V RMSNorm + 128-dim Gemma4 cross-mixed NeoX RoPE
+    + Design-C channel permutation (+ optional direct kv640 HBM scatter write).
+
+    Head dim = 512, rotary_dim = 128 (rope_angles = 64):
+      Rotated dims: [0:64] cross-mixed with [256:320]
+      NoPE dims:    [64:256] (192) and [320:512] (192) -> 384 total
+
+    Q output layout (512): [Q_nope(64:256) | Q_nope(320:512) | Q_rot(0:64) | Q_rot(256:320)]
+    KV640 layout    (640): [V_r(0:64) | V_r(256:320) | NoPE(64:256) | NoPE(320:512) | K_r(0:64) | K_r(256:320)]
+    (When WRITE_KV640=False for prefill/tc_piecewise, writes contiguous
+      k_out=[NoPE | K_r] and v_out=[V_r | NoPE] instead.)
+    """
+    tok = tl.program_id(0)
+    h_idx = tl.program_id(1)
+
+    pos = tl.load(positions_ptr + tok).to(tl.int64)
+    offs_64 = tl.arange(0, 64)
+    offs_192 = tl.arange(0, 256)
+    mask_192 = offs_192 < 192
+
+    cs_base = cos_sin_ptr + pos * cos_sin_stride_pos
+    cos_v = tl.load(cs_base + offs_64).to(tl.float32)
+    sin_v = tl.load(cs_base + 256 + offs_64).to(tl.float32)
+
+    if h_idx < NUM_Q_HEADS:
+        base = qkv_ptr + tok * qkv_stride_m + h_idx * 512
+        # Load all 4 segments of Q head (512 total): A=0:64, B=64:256, C=256:320, D=320:512
+        qa = tl.load(base + offs_64).to(tl.float32)
+        qb = tl.load(base + 64 + offs_192, mask=mask_192, other=0.0).to(tl.float32)
+        qc = tl.load(base + 256 + offs_64).to(tl.float32)
+        qd = tl.load(base + 320 + offs_192, mask=mask_192, other=0.0).to(tl.float32)
+
+        ss = (
+            tl.sum(qa * qa, axis=0)
+            + tl.sum(qb * qb, axis=0)
+            + tl.sum(qc * qc, axis=0)
+            + tl.sum(qd * qd, axis=0)
+        )
+        rrms = tl.rsqrt(ss / 512.0 + eps)
+
+        wa = tl.load(q_norm_w_ptr + offs_64).to(tl.float32)
+        wb = tl.load(q_norm_w_ptr + 64 + offs_192, mask=mask_192, other=0.0).to(tl.float32)
+        wc = tl.load(q_norm_w_ptr + 256 + offs_64).to(tl.float32)
+        wd = tl.load(q_norm_w_ptr + 320 + offs_192, mask=mask_192, other=0.0).to(tl.float32)
+
+        # Match Gemma4RMSNorm -> BF16 rounding before RoPE
+        na = (qa * rrms * wa).to(q_out_ptr.dtype.element_ty).to(tl.float32)
+        nb = (qb * rrms * wb).to(q_out_ptr.dtype.element_ty)
+        nc = (qc * rrms * wc).to(q_out_ptr.dtype.element_ty).to(tl.float32)
+        nd = (qd * rrms * wd).to(q_out_ptr.dtype.element_ty)
+
+        rot_a = (na * cos_v - nc * sin_v).to(q_out_ptr.dtype.element_ty)
+        rot_c = (nc * cos_v + na * sin_v).to(q_out_ptr.dtype.element_ty)
+
+        out_base = q_out_ptr + tok * q_out_stride_m + h_idx * q_out_stride_h
+        tl.store(out_base + offs_192, nb, mask=mask_192)
+        tl.store(out_base + 192 + offs_192, nd, mask=mask_192)
+        tl.store(out_base + 384 + offs_64, rot_a)
+        tl.store(out_base + 448 + offs_64, rot_c)
+    else:
+        kv_h = h_idx - NUM_Q_HEADS
+        base = qkv_ptr + tok * qkv_stride_m + q_size + kv_h * 512
+        ka = tl.load(base + offs_64).to(tl.float32)
+        kb = tl.load(base + 64 + offs_192, mask=mask_192, other=0.0).to(tl.float32)
+        kc = tl.load(base + 256 + offs_64).to(tl.float32)
+        kd = tl.load(base + 320 + offs_192, mask=mask_192, other=0.0).to(tl.float32)
+
+        ss = (
+            tl.sum(ka * ka, axis=0)
+            + tl.sum(kb * kb, axis=0)
+            + tl.sum(kc * kc, axis=0)
+            + tl.sum(kd * kd, axis=0)
+        )
+        rrms = tl.rsqrt(ss / 512.0 + eps)
+
+        # Unscaled RMSNorm (k_norm scalar c_L is folded into attn.scaling / bmm1_scale)
+        na_bf = (ka * rrms).to(q_out_ptr.dtype.element_ty)
+        nb_bf = (kb * rrms).to(q_out_ptr.dtype.element_ty)
+        nc_bf = (kc * rrms).to(q_out_ptr.dtype.element_ty)
+        nd_bf = (kd * rrms).to(q_out_ptr.dtype.element_ty)
+
+        na_f = na_bf.to(tl.float32)
+        nc_f = nc_bf.to(tl.float32)
+        kr_a = (na_f * cos_v - nc_f * sin_v).to(q_out_ptr.dtype.element_ty)
+        kr_c = (nc_f * cos_v + na_f * sin_v).to(q_out_ptr.dtype.element_ty)
+
+        if WRITE_KV640:
+            slot = tl.load(loc_ptr + tok).to(tl.int64)
+            if slot >= 0:
+                dst = kv640_ptr + slot * kv640_stride_m + kv_h * kv640_stride_h
+                tl.store(dst + offs_64, na_bf)
+                tl.store(dst + 64 + offs_64, nc_bf)
+                tl.store(dst + 128 + offs_192, nb_bf, mask=mask_192)
+                tl.store(dst + 320 + offs_192, nd_bf, mask=mask_192)
+                tl.store(dst + 512 + offs_64, kr_a)
+                tl.store(dst + 576 + offs_64, kr_c)
+        else:
+            k_dst = k_out_ptr + tok * k_out_stride_m + kv_h * k_out_stride_h
+            v_dst = v_out_ptr + tok * v_out_stride_m + kv_h * v_out_stride_h
+            # v_out = [V_r(0:64, 256:320) | NoPE(64:256, 320:512)]
+            tl.store(v_dst + offs_64, na_bf)
+            tl.store(v_dst + 64 + offs_64, nc_bf)
+            tl.store(v_dst + 128 + offs_192, nb_bf, mask=mask_192)
+            tl.store(v_dst + 320 + offs_192, nd_bf, mask=mask_192)
+            # k_out = [NoPE(64:256, 320:512) | K_r(0:64, 256:320)]
+            tl.store(k_dst + offs_192, nb_bf, mask=mask_192)
+            tl.store(k_dst + 192 + offs_192, nd_bf, mask=mask_192)
+            tl.store(k_dst + 384 + offs_64, kr_a)
+            tl.store(k_dst + 448 + offs_64, kr_c)
+
+
+def gemma4_full_qkv_norm_rope_kv640_write(
+    qkv: torch.Tensor,
+    q_norm_weight: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    positions: torch.Tensor,
+    kv640_buf: torch.Tensor,
+    out_cache_loc: torch.Tensor,
+    num_q_heads: int,
+    num_kv_heads: int,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Decode/verify one-kernel Design C norm + RoPE + Q-perm + direct kv640 HBM write."""
+    num_tokens = qkv.shape[0]
+    q_out = torch.empty((num_tokens, num_q_heads, 512), dtype=qkv.dtype, device=qkv.device)
+    if num_tokens == 0:
+        return q_out
+    q_size = num_q_heads * 512
+    grid = (num_tokens, num_q_heads + num_kv_heads)
+    _gemma4_full_design_c_norm_rope_kernel[grid](
+        qkv,
+        q_norm_weight,
+        cos_sin_cache,
+        positions,
+        q_out,
+        kv640_buf,
+        out_cache_loc,
+        q_out,  # unused dummy ptr
+        q_out,  # unused dummy ptr
+        qkv.stride(0),
+        cos_sin_cache.stride(0),
+        q_out.stride(0),
+        q_out.stride(1),
+        kv640_buf.stride(0),
+        kv640_buf.stride(1),
+        0,
+        0,
+        0,
+        0,
+        q_size,
+        eps,
+        NUM_Q_HEADS=num_q_heads,
+        NUM_KV_HEADS=num_kv_heads,
+        WRITE_KV640=True,
+        num_warps=4,
+    )
+    return q_out
+
+
+def gemma4_full_qk_norm_rope_design_c(
+    qkv: torch.Tensor,
+    q_norm_weight: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    positions: torch.Tensor,
+    num_q_heads: int,
+    num_kv_heads: int,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Prefill/tc_piecewise Design C fused norm + RoPE -> contiguous (q_perm, k_perm, v_perm)."""
+    num_tokens = qkv.shape[0]
+    q_out = torch.empty((num_tokens, num_q_heads, 512), dtype=qkv.dtype, device=qkv.device)
+    k_out = torch.empty((num_tokens, num_kv_heads, 512), dtype=qkv.dtype, device=qkv.device)
+    v_out = torch.empty((num_tokens, num_kv_heads, 512), dtype=qkv.dtype, device=qkv.device)
+    if num_tokens == 0:
+        return q_out, k_out, v_out
+    q_size = num_q_heads * 512
+    grid = (num_tokens, num_q_heads + num_kv_heads)
+    _gemma4_full_design_c_norm_rope_kernel[grid](
+        qkv,
+        q_norm_weight,
+        cos_sin_cache,
+        positions,
+        q_out,
+        q_out,  # unused dummy ptr
+        positions,  # unused dummy ptr
+        k_out,
+        v_out,
+        qkv.stride(0),
+        cos_sin_cache.stride(0),
+        q_out.stride(0),
+        q_out.stride(1),
+        0,
+        0,
+        k_out.stride(0),
+        k_out.stride(1),
+        v_out.stride(0),
+        v_out.stride(1),
+        q_size,
+        eps,
+        NUM_Q_HEADS=num_q_heads,
+        NUM_KV_HEADS=num_kv_heads,
+        WRITE_KV640=False,
+        num_warps=4,
+    )
+    return q_out, k_out, v_out

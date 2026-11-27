@@ -998,12 +998,14 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         layer: RadixAttention,
         head_dim: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        k_cache = k_cache.view(
-            -1, self.page_size, layer.tp_k_head_num, head_dim
-        ).permute(0, 2, 1, 3)
-        v_cache = v_cache.view(
-            -1, self.page_size, layer.tp_v_head_num, head_dim
-        ).permute(0, 2, 1, 3)
+        if k_cache.ndim != 4:
+            k_cache = k_cache.view(
+                -1, self.page_size, layer.tp_k_head_num, head_dim
+            ).permute(0, 2, 1, 3)
+        if v_cache.ndim != 4:
+            v_cache = v_cache.view(
+                -1, self.page_size, layer.tp_v_head_num, head_dim
+            ).permute(0, 2, 1, 3)
         if layer.tp_k_head_num == 1:
             k_cache = canonicalize_stride(k_cache)
         if layer.tp_v_head_num == 1:
@@ -1190,12 +1192,14 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         q = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
         # [num_pages, page_size, num_kv_heads, head_dim] -> [num_pages, num_kv_heads, page_size, head_dim]
         k_cache, v_cache = self.token_to_kv_pool.get_kv_buffer(layer.layer_id)
-        k_cache = k_cache.view(
-            -1, self.page_size, layer.tp_k_head_num, layer.head_dim
-        ).permute(0, 2, 1, 3)
-        v_cache = v_cache.view(
-            -1, self.page_size, layer.tp_v_head_num, layer.head_dim
-        ).permute(0, 2, 1, 3)
+        if k_cache.ndim != 4:
+            k_cache = k_cache.view(
+                -1, self.page_size, layer.tp_k_head_num, layer.head_dim
+            ).permute(0, 2, 1, 3)
+        if v_cache.ndim != 4:
+            v_cache = v_cache.view(
+                -1, self.page_size, layer.tp_v_head_num, layer.head_dim
+            ).permute(0, 2, 1, 3)
 
         if layer.tp_k_head_num == 1:
             k_cache = canonicalize_stride(k_cache)

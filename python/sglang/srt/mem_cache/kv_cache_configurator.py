@@ -1223,6 +1223,16 @@ class KVCacheConfigurator:
             if self.draft_swa_full_capacity
             else swa_max_total_num_tokens
         )
+        full_pool_class = None
+        if not self.is_draft_worker and get_model().kv_cache_dtype != "mxfp8":
+            from sglang.srt.mem_cache.design_c_kv640 import (
+                DesignCKV640TokenToKVPool,
+                is_gemma4_design_c_kv640_enabled,
+            )
+
+            if is_gemma4_design_c_kv640_enabled(self.model_config, self.server_args):
+                full_pool_class = DesignCKV640TokenToKVPool
+
         token_to_kv_pool = SWAKVPool(
             size=full_max_total_num_tokens,
             size_swa=size_swa,
@@ -1236,6 +1246,7 @@ class KVCacheConfigurator:
             device=self.device,
             enable_kv_cache_copy=(self.server_args.speculative_algorithm is not None),
             token_to_kv_pool_class=swa_pool_class,
+            full_token_to_kv_pool_class=full_pool_class,
             **kwargs,
         )
         return token_to_kv_pool

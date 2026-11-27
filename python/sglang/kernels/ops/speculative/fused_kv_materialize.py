@@ -407,8 +407,13 @@ class FusedKVMaterializeHelper:
 
         if ctx_hidden.device != self.device:
             ctx_hidden = ctx_hidden.to(self.device, non_blocking=True)
-        if ctx_hidden.dtype != self.flat_kv_weight_t.dtype:
-            ctx_hidden = ctx_hidden.to(self.flat_kv_weight_t.dtype)
+        target_dtype = (
+            self._input_dtype
+            if getattr(self, "_quantized_proj", None) is not None
+            else self.flat_kv_weight_t.dtype
+        )
+        if ctx_hidden.dtype != target_dtype:
+            ctx_hidden = ctx_hidden.to(target_dtype)
         if positions.device != self.device:
             positions = positions.to(
                 device=self.device, dtype=torch.int64, non_blocking=True
@@ -428,15 +433,18 @@ class FusedKVMaterializeHelper:
         assert self._k_workspace is not None
         assert self._v_workspace is not None
 
-        proj_out_2d = self._proj_workspace[:total_ctx]
-        if self._mm_out_supported:
-            try:
-                torch.mm(ctx_hidden, self.flat_kv_weight_t, out=proj_out_2d)
-            except Exception:
-                self._mm_out_supported = False
-                proj_out_2d = torch.mm(ctx_hidden, self.flat_kv_weight_t)
+        if getattr(self, "_quantized_proj", None) is not None:
+            proj_out_2d = self._quantized_proj(ctx_hidden)
         else:
-            proj_out_2d = torch.mm(ctx_hidden, self.flat_kv_weight_t)
+            proj_out_2d = self._proj_workspace[:total_ctx]
+            if self._mm_out_supported:
+                try:
+                    torch.mm(ctx_hidden, self.flat_kv_weight_t, out=proj_out_2d)
+                except Exception:
+                    self._mm_out_supported = False
+                    proj_out_2d = torch.mm(ctx_hidden, self.flat_kv_weight_t)
+            else:
+                proj_out_2d = torch.mm(ctx_hidden, self.flat_kv_weight_t)
 
         proj_out = proj_out_2d.view(total_ctx, self.n_layers, self.layer_out_dim)
         tmp_k = self._k_workspace[:, :total_ctx]

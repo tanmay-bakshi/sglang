@@ -1300,8 +1300,25 @@ def get_mha_host_pool_cls(device_pool: MHATokenToKVPool) -> type:
     """Pick the right MHA host-pool class based on the device pool's K/V dims.
 
     Returns ``AsymmetricMHATokenToKVPoolHost`` when ``head_dim != v_head_dim``
-    (e.g. MiMo-V2), else the default ``MHATokenToKVPoolHost``.
+    (e.g. MiMo-V2), ``DesignCKV640TokenToKVPoolHost`` for packed 640-dim Gemma 4
+    full layers, else the default ``MHATokenToKVPoolHost``.
     """
+    if getattr(device_pool, "is_design_c_kv640", False):
+        from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
+
+        class DesignCKV640TokenToKVPoolHost(MLATokenToKVPoolHost):
+            def __init__(self, device_pool, *args, **kwargs):
+                kwargs.setdefault("override_kv_cache_dim", int(device_pool.kv_cache_dim))
+                super().__init__(device_pool, *args, **kwargs)
+
+            def get_size_per_token(self):
+                self.kv_lora_rank = 0
+                self.qk_rope_head_dim = 0
+                self.layer_num = self._effective_host_layer_num()
+                self.kv_cache_dim = int(self.override_kv_cache_dim)
+                return self.kv_cache_dim * self.dtype.itemsize * self.layer_num
+
+        return DesignCKV640TokenToKVPoolHost
     if device_pool.head_dim != device_pool.v_head_dim:
         return AsymmetricMHATokenToKVPoolHost
     return MHATokenToKVPoolHost

@@ -387,6 +387,7 @@ class LogitsProcessor(nn.Module):
         )
 
         self.input_logprob_processor = InputLogprobProcessor()
+        self._enable_deferred_dflash_verify = False
 
     def forward(
         self,
@@ -728,6 +729,37 @@ class LogitsProcessor(nn.Module):
         if self.logit_scale is not None:
             logits.mul_(self.logit_scale)
 
+        if (
+            self._enable_deferred_dflash_verify
+            and logits_metadata.forward_mode.is_target_verify()
+            and self.do_tensor_parallel_all_gather
+            and not self.use_attn_tp_group
+            and not self.do_tensor_parallel_all_gather_dp_attn
+            and not self.return_full_logits
+            and logits.dtype == torch.bfloat16
+            and hasattr(lm_head, "shard_indices")
+            and int(lm_head.shard_indices.num_added_elements) == 0
+        ):
+            num_org = int(lm_head.shard_indices.num_org_elements)
+            if logits.shape[-1] > num_org:
+                logits = logits[:, :num_org]
+            logits_buffer = (
+                logits_metadata.next_token_logits_buffer if use_logits_buffer else None
+            )
+            if (
+                logits_buffer is not None
+                and logits_buffer.numel() * logits_buffer.element_size()
+                >= logits.numel() * logits.element_size()
+            ):
+                local_buf = (
+                    logits_buffer.view(logits.dtype)
+                    .reshape(-1)[: logits.numel()]
+                    .view(logits.shape)
+                )
+                local_buf.copy_(logits)
+                return local_buf
+            return logits
+
         if self.do_tensor_parallel_all_gather:
             if self.use_attn_tp_group:
                 logits = self._gather_attn_tp_logits(logits)
@@ -750,6 +782,29 @@ class LogitsProcessor(nn.Module):
                     logits / self.final_logit_softcapping
                 )
 
+        return logits
+
+    def materialize_deferred_verify_logits(
+        self, local_logits: torch.Tensor
+    ) -> torch.Tensor:
+        """Fallback materialization of full FP32 softcapped logits from deferred local shard."""
+        if self.do_tensor_parallel_all_gather:
+            if self.use_attn_tp_group:
+                logits = self._gather_attn_tp_logits(local_logits)
+            else:
+                logits = self._logits_gatherer(local_logits)
+        else:
+            logits = local_logits
+        if logits.shape[-1] > self.vocab_size:
+            logits = logits[:, : self.vocab_size]
+        logits = logits.float()
+        if self.final_logit_softcapping:
+            if not (_is_npu or _is_cpu):
+                fused_softcap(logits, self.final_logit_softcapping)
+            else:
+                logits = self.final_logit_softcapping * torch.tanh(
+                    logits / self.final_logit_softcapping
+                )
         return logits
 
     def _compute_lm_head(

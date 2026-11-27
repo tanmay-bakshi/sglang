@@ -355,10 +355,20 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         self._page_size = kvc.page_size
 
         # Full layer per-token memory (bytes)
+        from sglang.srt.mem_cache.design_c_kv640 import (
+            is_gemma4_design_c_kv640_enabled,
+        )
+
+        full_kv_dims = (
+            640
+            if (
+                not kvc.is_draft_worker
+                and is_gemma4_design_c_kv640_enabled(model_config, kvc.server_args)
+            )
+            else (model_config.head_dim + model_config.v_head_dim)
+        )
         self._full_per_token = (
-            model_config.get_num_kv_heads(tp_size)
-            * (model_config.head_dim + model_config.v_head_dim)
-            * kv_size
+            model_config.get_num_kv_heads(tp_size) * full_kv_dims * kv_size
         )
 
         # SWA layer per-token memory (bytes)

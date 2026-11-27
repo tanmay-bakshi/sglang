@@ -29,6 +29,8 @@ from sglang.kernels.ops.attention.gemma4_qkv_norm_rope import (
     gemma4_qkv_norm_rope,
 )
 from sglang.kernels.ops.layernorm.gemma4_fused_ops import (
+    gemma4_full_qk_norm_rope_design_c,
+    gemma4_full_qkv_norm_rope_kv640_write,
     gemma4_fused_routing,
     gemma_dual_rmsnorm_residual_scalar,
     gemma_qkv_rmsnorm,
@@ -594,6 +596,7 @@ class Gemma4Attention(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("attn", prefix),
         )
+        self._design_c_kv640 = False
 
     def forward(
         self,
@@ -603,6 +606,76 @@ class Gemma4Attention(nn.Module):
         **kwargs,
     ):
         qkv, _ = self.qkv_proj(hidden_states)
+        if (
+            not self._design_c_kv640
+            and self.sliding_window is None
+            and not torch.compiler.is_compiling()
+        ):
+            from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
+
+            _pool = get_token_to_kv_pool()
+            if (
+                _pool is not None
+                and hasattr(_pool, "get_packed_kv_buffer")
+                and _pool.get_packed_kv_buffer(self.attn.layer_id) is not None
+            ):
+                raise RuntimeError(
+                    f"Layer {self.layer_id}: DesignCKV640 pool is active but _design_c_kv640 was not enabled!"
+                )
+        if self._design_c_kv640 and not (
+            self.is_kv_shared_layer and self.kv_shared_layer_index is not None
+        ):
+            packed_buf = None
+            if (
+                not torch.compiler.is_compiling()
+                and not forward_batch.forward_mode.is_extend()
+                and forward_batch.out_cache_loc is not None
+            ):
+                from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
+
+                _pool = get_token_to_kv_pool()
+                if _pool is not None and hasattr(_pool, "get_packed_kv_buffer"):
+                    packed_buf = _pool.get_packed_kv_buffer(self.attn.layer_id)
+            if packed_buf is not None:
+                q = gemma4_full_qkv_norm_rope_kv640_write(
+                    qkv,
+                    self.q_norm.weight.data,
+                    self.rotary_emb.cos_sin_cache,
+                    positions,
+                    packed_buf,
+                    forward_batch.out_cache_loc,
+                    self.num_heads,
+                    self.num_kv_heads,
+                    self.q_norm.eps,
+                )
+                attn_output = self.attn(
+                    q,
+                    None,
+                    None,
+                    forward_batch=forward_batch,
+                    save_kv_cache=False,
+                )
+            else:
+                q, k, v = gemma4_full_qk_norm_rope_design_c(
+                    qkv,
+                    self.q_norm.weight.data,
+                    self.rotary_emb.cos_sin_cache,
+                    positions,
+                    self.num_heads,
+                    self.num_kv_heads,
+                    self.q_norm.eps,
+                )
+                attn_output = self.attn(
+                    q,
+                    k,
+                    v,
+                    forward_batch=forward_batch,
+                    save_kv_cache=True,
+                )
+            if attn_output.dim() == 3:
+                attn_output = attn_output.flatten(-2, -1)
+            output, _ = self.o_proj(attn_output)
+            return output
         if self.use_qk_proj:
             q, k = qkv.split([self.q_size, self.kv_size], dim=-1)
             v = None
@@ -1616,6 +1689,11 @@ class Gemma4ForCausalLM(PreTrainedModel):
                 names = sorted(p for p in unloaded_params if pred(p))
                 if names:
                     logger.log(level, "%s: %s", msg, names)
+        from sglang.srt.mem_cache.design_c_kv640 import (
+            maybe_enable_gemma4_design_c_kv640,
+        )
+
+        maybe_enable_gemma4_design_c_kv640(self.model)
         return loaded_params
 
     def _shard_weight(self, weight: torch.Tensor) -> torch.Tensor:

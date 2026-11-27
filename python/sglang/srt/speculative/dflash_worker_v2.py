@@ -32,7 +32,21 @@ from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
     BaseCudaGraphRunner,
 )
 from sglang.srt.model_executor.runner.eager_runner import EagerRunner
-from sglang.srt.runtime_context import get_parallel
+import os as _os
+
+from sglang.srt.runtime_context import get_parallel, get_spec
+from sglang.srt.speculative.dflash_dist_verify import (
+    dist_greedy_argmax_bf16,
+    dist_topk_sampling_verify_to_decision,
+    finalize_dist_verify_outputs,
+    pack_bf16_and_id_to_i64_into,
+    select_best_packed_id_into,
+)
+from sglang.srt.speculative.dflash_draft_quant import (
+    QuantizedDraftLMHead,
+    get_dflash_draft_quant_mode,
+    quantize_dflash_draft_model,
+)
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
@@ -83,15 +97,21 @@ class _DflashDraftSampler:
     cuda graph so the draft sampling is captured and counted in fwd_occupancy.
     DFLASH's draft has no head of its own; it borrows the target `lm_head`.
 
-    tp=1: plain argmax over the local (full) vocab shard.
-    tp>1: per-rank shard (max, global id) -> all-gather -> first-max select.
-    Tie resolution is bit-exact vs a full-vocab argmax: ranks own contiguous
-    ascending vocab shards and torch.argmax returns the FIRST max index.
-    No added-vocab support (the builder bails to eager in that case).
+    Supports optional lossless draft-only quantized lm_head copy (never modifies
+    target lm_head) and fuses tp>1 (max, id) all-gather into 1 packed int64
+    collective with exact IEEE BF16 ordering and lowest-id tie breaking.
     """
 
     def __init__(
-        self, *, weight, block_size, num_org, org_vocab_start, max_bs, tp_group=None
+        self,
+        *,
+        weight,
+        block_size,
+        num_org,
+        org_vocab_start,
+        max_bs,
+        tp_group=None,
+        quant_mode: str = "none",
     ):
         self.weight = weight
         self.block_size = int(block_size)
@@ -99,6 +119,12 @@ class _DflashDraftSampler:
         self.org_vocab_start = int(org_vocab_start)
         self.tp_group = tp_group
         self.tp_size = int(tp_group.world_size) if tp_group is not None else 1
+        self.quant_lm_head = None
+        if quant_mode != "none" and weight.dtype == torch.bfloat16:
+            if (self.num_org % 16 == 0) and (int(weight.shape[1]) % 16 == 0):
+                self.quant_lm_head = QuantizedDraftLMHead(
+                    weight[: self.num_org], mode=quant_mode
+                )
         max_tokens = int(max_bs) * (self.block_size - 1)
         device = weight.device
         # Proposed draft tokens: written in-graph, read by the worker after replay.
@@ -111,18 +137,27 @@ class _DflashDraftSampler:
             self.local_arg = torch.empty(
                 (max_tokens,), dtype=torch.int64, device=device
             )
-            self.gathered_max = torch.empty(
-                (self.tp_size * max_tokens,), dtype=weight.dtype, device=device
-            )
-            self.gathered_ids = torch.empty(
-                (self.tp_size * max_tokens,), dtype=torch.int64, device=device
-            )
-            self.best_rank = torch.empty(
-                (1, max_tokens), dtype=torch.int64, device=device
-            )
-            self.selected_ids = torch.empty(
-                (1, max_tokens), dtype=torch.int64, device=device
-            )
+            self.use_packed_ag = weight.dtype == torch.bfloat16
+            if self.use_packed_ag:
+                self.packed_local = torch.empty(
+                    (max_tokens,), dtype=torch.int64, device=device
+                )
+                self.packed_gathered = torch.empty(
+                    (self.tp_size * max_tokens,), dtype=torch.int64, device=device
+                )
+            else:
+                self.gathered_max = torch.empty(
+                    (self.tp_size * max_tokens,), dtype=weight.dtype, device=device
+                )
+                self.gathered_ids = torch.empty(
+                    (self.tp_size * max_tokens,), dtype=torch.int64, device=device
+                )
+                self.best_rank = torch.empty(
+                    (1, max_tokens), dtype=torch.int64, device=device
+                )
+                self.selected_ids = torch.empty(
+                    (1, max_tokens), dtype=torch.int64, device=device
+                )
 
     def __call__(self, hidden_states, input_ids=None):
         # draft tokens are block positions 1: (pos 0 is the seeded bonus token)
@@ -133,7 +168,10 @@ class _DflashDraftSampler:
         if hs.dtype != self.weight.dtype:
             hs = hs.to(self.weight.dtype)
         n = hs.shape[0]
-        logits = torch.matmul(hs, self.weight[: self.num_org].T)
+        if self.quant_lm_head is not None:
+            logits = self.quant_lm_head(hs)
+        else:
+            logits = torch.matmul(hs, self.weight[: self.num_org].T)
         if self.tp_size == 1:
             tokens = torch.argmax(logits, dim=-1).to(torch.long)
             if self.org_vocab_start:
@@ -143,6 +181,15 @@ class _DflashDraftSampler:
         local_max = self.local_max[:n]
         local_arg = self.local_arg[:n]
         torch.max(logits, dim=-1, out=(local_max, local_arg))
+        if self.use_packed_ag:
+            packed_local = self.packed_local[:n]
+            pack_bf16_and_id_to_i64_into(
+                local_max, local_arg, self.org_vocab_start, packed_local
+            )
+            packed_gathered = self.packed_gathered[: self.tp_size * n]
+            self.tp_group.all_gather_into_tensor(packed_gathered, packed_local)
+            select_best_packed_id_into(packed_gathered, self.tp_size, self.out[:n])
+            return
         if self.org_vocab_start:
             local_arg.add_(self.org_vocab_start)
         gathered_max = self.gathered_max[: self.tp_size * n]
@@ -283,6 +330,63 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._fused_kv_helper: Optional[object] = None
         if self._use_fused_kv_materialize:
             self._init_fused_kv_helper()
+
+        self._draft_quant_mode = get_dflash_draft_quant_mode() if is_cuda() else "none"
+        if self._draft_quant_mode != "none":
+            quantize_dflash_draft_model(
+                self.draft_model,
+                self._fused_kv_helper,
+                mode=self._draft_quant_mode,
+                tp_rank=self.ps.tp_rank,
+            )
+
+        # Opt-in deferred local BF16 verify logits on the target LogitsProcessor
+        # so DFlashWorkerV2 can run distributed top-k / greedy verify without full-vocab AG.
+        _spec_cfg = get_spec()
+        self._dist_verify_threshold_single = float(
+            _spec_cfg.speculative_accept_threshold_single
+        )
+        self._dist_verify_threshold_acc = max(
+            float(_spec_cfg.speculative_accept_threshold_acc), 1e-9
+        )
+        self._use_dist_verify = (
+            is_cuda()
+            and _os.environ.get("SGLANG_DFLASH_DIST_VERIFY", "1") != "0"
+            and get_tp_group().world_size > 1
+        )
+        target_model = self._target_worker.model_runner.model
+        target_lp = getattr(target_model, "logits_processor", None)
+        target_lm_head = getattr(target_model, "lm_head", None)
+        if (
+            self._use_dist_verify
+            and target_lp is not None
+            and target_lm_head is not None
+            and hasattr(target_lm_head, "shard_indices")
+            and int(target_lm_head.shard_indices.num_added_elements) == 0
+            and getattr(target_lp, "do_tensor_parallel_all_gather", False)
+            and not getattr(target_lp, "use_attn_tp_group", False)
+            and not getattr(target_lp, "do_tensor_parallel_all_gather_dp_attn", False)
+            and not getattr(target_lp, "return_full_logits", False)
+        ):
+            target_lp._enable_deferred_dflash_verify = True
+            self._dist_verify_num_org = int(target_lm_head.shard_indices.num_org_elements)
+            self._dist_verify_vocab_start = int(
+                target_lm_head.shard_indices.org_vocab_start_index
+            )
+            self._dist_verify_softcap = float(
+                getattr(target_lp, "final_logit_softcapping", 0.0) or 0.0
+            )
+            if self.ps.tp_rank == 0:
+                logger.info(
+                    "DFLASH distributed local top-k/greedy target verify enabled "
+                    "(local_vocab=%d, softcap=%s).",
+                    self._dist_verify_num_org,
+                    getattr(target_lp, "final_logit_softcapping", None),
+                )
+        else:
+            self._use_dist_verify = False
+            self._dist_verify_num_org = 0
+            self._dist_verify_vocab_start = 0
 
         supports_gpu_triton = is_cuda() or is_hip()
         self._use_triton_prepare_block = supports_gpu_triton
@@ -453,6 +557,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             org_vocab_start=org_vocab_start,
             max_bs=max(self.server_args.cuda_graph_config.decode.bs),
             tp_group=tp_group if tp_group.world_size > 1 else None,
+            quant_mode=self._draft_quant_mode,
         )
 
     def _init_fused_kv_helper(self) -> None:
@@ -1789,90 +1894,215 @@ class DFlashWorkerV2(BaseSpecWorker):
             logits_output = target_out.logits_output
             can_run_cuda_graph = target_out.can_run_cuda_graph
 
-            grammar_mask = None
-            if batch.has_grammar:
-                grammar_mask = build_grammar_vocab_mask(
-                    reqs=batch.reqs,
-                    tree=grammar_tree,
-                    sampling_info=batch.sampling_info,
-                    device=logits_output.next_token_logits.device,
-                    barrier=grammar_barrier,
-                )
-
+            is_deferred_local = (
+                self._use_dist_verify
+                and logits_output.next_token_logits is not None
+                and logits_output.next_token_logits.dtype == torch.bfloat16
+                and int(logits_output.next_token_logits.shape[-1]) == self._dist_verify_num_org
+            )
+            has_logits_adjustments = False
             if sampling_info is not None:
-                apply_dflash_verify_logits_adjustments(
-                    next_token_logits=logits_output.next_token_logits,
-                    sampling_info=sampling_info,
-                    draft_token_num=int(self.block_size),
+                _pen = getattr(sampling_info, "penalizer_orchestrator", None)
+                has_logits_adjustments = bool(
+                    getattr(sampling_info, "has_custom_logit_processor", False)
+                    or getattr(sampling_info, "acc_linear_penalties", None) is not None
+                    or getattr(sampling_info, "logit_bias", None) is not None
+                    or getattr(sampling_info, "grammar_mask", None) is not None
+                    or (_pen is not None and _pen.is_required)
                 )
 
-            # Constrain every chain position before accept picks from it.
-            if grammar_mask is not None:
-                grammar_mask.apply(logits_output.next_token_logits)
+            dist_mode = None
+            if is_deferred_local and not batch.has_grammar and not has_logits_adjustments:
+                if sampling_info is None or sampling_info.is_all_greedy:
+                    dist_mode = "greedy"
+                elif (
+                    is_dflash_sampling_verify_available()
+                    and bool(getattr(sampling_info, "need_top_k_sampling", False))
+                    and draft_input.max_top_k is not None
+                    and 0 < int(draft_input.max_top_k) <= 128
+                ):
+                    dist_mode = "topk"
+
+            if is_deferred_local and dist_mode is None:
+                # Full-vocab fallback for grammar, penalties, logit_bias, top_k > 128, or top_k == -1.
+                target_lp = self.target_worker.model_runner.model.logits_processor
+                logits_output.next_token_logits = target_lp.materialize_deferred_verify_logits(
+                    logits_output.next_token_logits
+                )
 
             candidates = draft_tokens
             new_seq_lens = None
-            if (
-                sampling_info is not None
-                and not sampling_info.is_all_greedy
-                and is_dflash_sampling_verify_available()
-            ):
-                accept_len, bonus = compute_dflash_sampling_correct_drafts_and_bonus(
+            if dist_mode == "topk":
+                decision_buf = dist_topk_sampling_verify_to_decision(
+                    local_logits=logits_output.next_token_logits,
                     candidates=candidates,
-                    next_token_logits=logits_output.next_token_logits,
                     sampling_info=sampling_info,
-                    max_top_k=draft_input.max_top_k,
+                    org_vocab_start=self._dist_verify_vocab_start,
+                    tp_group=get_tp_group(),
+                    final_logit_softcapping=self._dist_verify_softcap,
+                    max_top_k=int(draft_input.max_top_k),
                     uniform_top_k_value=draft_input.uniform_top_k_value,
+                    threshold_single=self._dist_verify_threshold_single,
+                    threshold_acc=self._dist_verify_threshold_acc,
                 )
-                accept_len, bonus = self._agree_verify_decision(accept_len, bonus)
-                commit_lens = accept_len.to(torch.int32) + 1  # [bs]
-                out_tokens = torch.empty(
-                    (bs, int(self.block_size)), dtype=torch.int64, device=device
+                if self._decision_group.world_size > 1:
+                    self._decision_group.broadcast(decision_buf, src=0)
+                (
+                    accept_len,
+                    commit_lens,
+                    bonus,
+                    out_tokens,
+                    new_seq_lens,
+                ) = self._next_accept_bonus_buffers(bs)
+                finalize_dist_verify_outputs(
+                    decision_buf=decision_buf,
+                    candidates=candidates,
+                    prefix_lens=prefix_lens,
+                    accept_lens_out=accept_len,
+                    commit_lens_out=commit_lens,
+                    bonus_ids_out=bonus,
+                    out_tokens_out=out_tokens,
+                    new_seq_lens_out=new_seq_lens,
                 )
-                if int(self.block_size) > 1:
-                    out_tokens[:, : int(self.block_size) - 1].copy_(candidates[:, 1:])
-                out_tokens[:, int(self.block_size) - 1].fill_(0)
-                out_tokens.scatter_(
-                    1, accept_len.to(torch.int64)[:, None], bonus[:, None]
-                )
-            else:
-                target_predict = torch.argmax(
-                    logits_output.next_token_logits, dim=-1
+            elif dist_mode == "greedy":
+                target_predict = dist_greedy_argmax_bf16(
+                    local_logits=logits_output.next_token_logits,
+                    org_vocab_start=self._dist_verify_vocab_start,
+                    tp_group=get_tp_group(),
                 ).view(bs, int(self.block_size))
                 if self._use_triton_accept_bonus:
-                    try:
-                        (
-                            accept_len,
-                            commit_lens,
-                            bonus,
-                            out_tokens,
-                            new_seq_lens,
-                        ) = self._next_accept_bonus_buffers(bs)
-                        _compute_dflash_accept_bonus_triton_unchecked(
-                            candidates=candidates,
-                            target_top1=target_predict,
-                            accept_lens_out=accept_len,
-                            commit_lens_out=commit_lens,
-                            bonus_ids_out=bonus,
-                            out_tokens_out=out_tokens,
-                            prefix_lens=prefix_lens,
-                            new_seq_lens_out=new_seq_lens,
-                        )
-                    except Exception as e:
-                        self._use_triton_accept_bonus = False
-                        logger.warning(
-                            "DFLASH Triton accept/bonus failed; falling back to eager path: %s",
-                            e,
-                        )
+                    (
+                        accept_len,
+                        commit_lens,
+                        bonus,
+                        out_tokens,
+                        new_seq_lens,
+                    ) = self._next_accept_bonus_buffers(bs)
+                    _compute_dflash_accept_bonus_triton_unchecked(
+                        candidates=candidates,
+                        target_top1=target_predict,
+                        accept_lens_out=accept_len,
+                        commit_lens_out=commit_lens,
+                        bonus_ids_out=bonus,
+                        out_tokens_out=out_tokens,
+                        prefix_lens=prefix_lens,
+                        new_seq_lens_out=new_seq_lens,
+                    )
+                else:
+                    accept_len, bonus = compute_dflash_correct_drafts_and_bonus(
+                        candidates=candidates,
+                        target_predict=target_predict,
+                    )
+                    commit_lens = accept_len.to(torch.int32) + 1
+                    out_tokens = torch.empty(
+                        (bs, int(self.block_size)), dtype=torch.int64, device=device
+                    )
+                    if int(self.block_size) > 1:
+                        out_tokens[:, : int(self.block_size) - 1].copy_(candidates[:, 1:])
+                    out_tokens[:, int(self.block_size) - 1].fill_(0)
+                    out_tokens.scatter_(
+                        1, accept_len.to(torch.int64)[:, None], bonus[:, None]
+                    )
+            else:
+                grammar_mask = None
+                if batch.has_grammar:
+                    grammar_mask = build_grammar_vocab_mask(
+                        reqs=batch.reqs,
+                        tree=grammar_tree,
+                        sampling_info=batch.sampling_info,
+                        device=logits_output.next_token_logits.device,
+                        barrier=grammar_barrier,
+                    )
+
+                if sampling_info is not None:
+                    apply_dflash_verify_logits_adjustments(
+                        next_token_logits=logits_output.next_token_logits,
+                        sampling_info=sampling_info,
+                        draft_token_num=int(self.block_size),
+                    )
+
+                # Constrain every chain position before accept picks from it.
+                if grammar_mask is not None:
+                    grammar_mask.apply(logits_output.next_token_logits)
+
+                if (
+                    sampling_info is not None
+                    and not sampling_info.is_all_greedy
+                    and is_dflash_sampling_verify_available()
+                ):
+                    accept_len, bonus = compute_dflash_sampling_correct_drafts_and_bonus(
+                        candidates=candidates,
+                        next_token_logits=logits_output.next_token_logits,
+                        sampling_info=sampling_info,
+                        max_top_k=draft_input.max_top_k,
+                        uniform_top_k_value=draft_input.uniform_top_k_value,
+                    )
+                    accept_len, bonus = self._agree_verify_decision(accept_len, bonus)
+                    commit_lens = accept_len.to(torch.int32) + 1  # [bs]
+                    out_tokens = torch.empty(
+                        (bs, int(self.block_size)), dtype=torch.int64, device=device
+                    )
+                    if int(self.block_size) > 1:
+                        out_tokens[:, : int(self.block_size) - 1].copy_(candidates[:, 1:])
+                    out_tokens[:, int(self.block_size) - 1].fill_(0)
+                    out_tokens.scatter_(
+                        1, accept_len.to(torch.int64)[:, None], bonus[:, None]
+                    )
+                else:
+                    target_predict = torch.argmax(
+                        logits_output.next_token_logits, dim=-1
+                    ).view(bs, int(self.block_size))
+                    if self._use_triton_accept_bonus:
+                        try:
+                            (
+                                accept_len,
+                                commit_lens,
+                                bonus,
+                                out_tokens,
+                                new_seq_lens,
+                            ) = self._next_accept_bonus_buffers(bs)
+                            _compute_dflash_accept_bonus_triton_unchecked(
+                                candidates=candidates,
+                                target_top1=target_predict,
+                                accept_lens_out=accept_len,
+                                commit_lens_out=commit_lens,
+                                bonus_ids_out=bonus,
+                                out_tokens_out=out_tokens,
+                                prefix_lens=prefix_lens,
+                                new_seq_lens_out=new_seq_lens,
+                            )
+                        except Exception as e:
+                            self._use_triton_accept_bonus = False
+                            logger.warning(
+                                "DFLASH Triton accept/bonus failed; falling back to eager path: %s",
+                                e,
+                            )
+                            accept_len, bonus = compute_dflash_correct_drafts_and_bonus(
+                                candidates=candidates,
+                                target_predict=target_predict,
+                            )
+                            commit_lens = accept_len.to(torch.int32) + 1  # [bs]
+                            out_tokens = torch.empty(
+                                (bs, int(self.block_size)),
+                                dtype=torch.int64,
+                                device=device,
+                            )
+                            if int(self.block_size) > 1:
+                                out_tokens[:, : int(self.block_size) - 1].copy_(
+                                    candidates[:, 1:]
+                                )
+                            out_tokens[:, int(self.block_size) - 1].fill_(0)
+                            out_tokens.scatter_(
+                                1, accept_len.to(torch.int64)[:, None], bonus[:, None]
+                            )
+                    else:
                         accept_len, bonus = compute_dflash_correct_drafts_and_bonus(
                             candidates=candidates,
                             target_predict=target_predict,
                         )
                         commit_lens = accept_len.to(torch.int32) + 1  # [bs]
                         out_tokens = torch.empty(
-                            (bs, int(self.block_size)),
-                            dtype=torch.int64,
-                            device=device,
+                            (bs, int(self.block_size)), dtype=torch.int64, device=device
                         )
                         if int(self.block_size) > 1:
                             out_tokens[:, : int(self.block_size) - 1].copy_(
@@ -1882,23 +2112,6 @@ class DFlashWorkerV2(BaseSpecWorker):
                         out_tokens.scatter_(
                             1, accept_len.to(torch.int64)[:, None], bonus[:, None]
                         )
-                else:
-                    accept_len, bonus = compute_dflash_correct_drafts_and_bonus(
-                        candidates=candidates,
-                        target_predict=target_predict,
-                    )
-                    commit_lens = accept_len.to(torch.int32) + 1  # [bs]
-                    out_tokens = torch.empty(
-                        (bs, int(self.block_size)), dtype=torch.int64, device=device
-                    )
-                    if int(self.block_size) > 1:
-                        out_tokens[:, : int(self.block_size) - 1].copy_(
-                            candidates[:, 1:]
-                        )
-                    out_tokens[:, int(self.block_size) - 1].fill_(0)
-                    out_tokens.scatter_(
-                        1, accept_len.to(torch.int64)[:, None], bonus[:, None]
-                    )
 
             if self._need_mamba_verify_commit:
                 assert seq_lens_pre_verify is not None

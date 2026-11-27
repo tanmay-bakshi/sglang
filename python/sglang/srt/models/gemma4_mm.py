@@ -1038,6 +1038,13 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
                 names = sorted(p for p in unloaded_params if pred(p))
                 if names:
                     logger.log(level, "%s: %s", msg, names)
+        from sglang.srt.mem_cache.design_c_kv640 import (
+            maybe_enable_gemma4_design_c_kv640,
+        )
+
+        if hasattr(self, "language_model"):
+            _tm = getattr(self.language_model, "model", self.language_model)
+            maybe_enable_gemma4_design_c_kv640(_tm)
         return loaded_params
 
     lora_pattern = re.compile(

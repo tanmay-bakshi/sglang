@@ -34,6 +34,7 @@ class SWAKVPool(BaseSWAKVPool):
         full_attention_layer_ids: List[int],
         device: str,
         token_to_kv_pool_class: KVCache = MHATokenToKVPool,
+        full_token_to_kv_pool_class: Optional[KVCache] = None,
         **kwargs,
     ):
         self.size = size
@@ -71,7 +72,12 @@ class SWAKVPool(BaseSWAKVPool):
         kwargs.pop("swa_head_num", None)
         kwargs.pop("swa_head_dim", None)
         kwargs.pop("swa_v_head_dim", None)
-        self.full_kv_pool = token_to_kv_pool_class(
+        full_cls = (
+            full_token_to_kv_pool_class
+            if full_token_to_kv_pool_class is not None
+            else token_to_kv_pool_class
+        )
+        self.full_kv_pool = full_cls(
             size=size,
             dtype=dtype,
             layer_num=self.full_layer_nums,
@@ -190,6 +196,16 @@ class SWAKVPool(BaseSWAKVPool):
             return self.swa_kv_pool.get_kv_buffer(layer_id_pool)
         else:
             return self.full_kv_pool.get_kv_buffer(layer_id_pool)
+
+    def get_packed_kv_buffer(self, layer_id: int):
+        self._wait_for_layer(layer_id)
+        layer_id_pool, is_swa_layer = self.layers_mapping[layer_id]
+        if is_swa_layer:
+            return None
+        getter = getattr(self.full_kv_pool, "get_packed_kv_buffer", None)
+        if getter is None:
+            return None
+        return getter(layer_id_pool)
 
     def get_kv_scale_buffer(self, layer_id: int):
         self._wait_for_layer(layer_id)
