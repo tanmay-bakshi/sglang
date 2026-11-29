@@ -99,6 +99,7 @@ from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
 from sglang.srt.lora.lora_drainer import LoRADrainer
 from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
 from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
+from sglang.srt.managers.idle_gpu_lease import IdleGpuLeaseController
 from sglang.srt.managers.io_struct import (
     AbortReq,
     ActiveRanksOutput,
@@ -106,6 +107,8 @@ from sglang.srt.managers.io_struct import (
     AddExternalCorpusReqOutput,
     AttachHiCacheStorageReqInput,
     AttachHiCacheStorageReqOutput,
+    AttachIdleLeaseReqInput,
+    AttachIdleLeaseReqOutput,
     BatchTokenizedEmbeddingReqInput,
     BatchTokenizedGenerateReqInput,
     CheckWeightsReqInput,
@@ -122,6 +125,8 @@ from sglang.srt.managers.io_struct import (
     DestroyWeightsUpdateGroupReqInput,
     DetachHiCacheStorageReqInput,
     DetachHiCacheStorageReqOutput,
+    DetachIdleLeaseReqInput,
+    DetachIdleLeaseReqOutput,
     DumperControlReqInput,
     DumperControlReqOutput,
     ExpertDistributionReq,
@@ -129,6 +134,8 @@ from sglang.srt.managers.io_struct import (
     ExpertDistributionReqType,
     FlushCacheReqInput,
     FreezeGCReq,
+    GetIdleLeaseStatusReqInput,
+    GetIdleLeaseStatusReqOutput,
     GetInternalStateReq,
     GetInternalStateReqOutput,
     GetWeightsByNameReqInput,
@@ -459,6 +466,7 @@ class Scheduler(
 
         # Init inter-process communication
         self.init_ipc_channels(port_args)
+        self.init_idle_gpu_lease()
         self.init_idle_sleeper()
 
         # Init ZBAL, switch allocator should before any torch alloc action
@@ -715,6 +723,23 @@ class Scheduler(
         except Exception as e:
             logger.warning("load snapshot writer init failed: %s", e)
 
+    def init_idle_gpu_lease(self) -> None:
+        self._idle_lease_cluster_attached: bool = False
+        if self.server_args.enable_idle_gpu_lease:
+            self.idle_gpu_lease: Optional[IdleGpuLeaseController] = (
+                IdleGpuLeaseController(
+                    rank=self.ps.tp_rank,
+                    gpu_id=self.gpu_id,
+                    allowed_socket_dir=self.server_args.idle_lease_socket_dir,
+                    default_busy_timeout_ms=self.server_args.idle_lease_busy_timeout_ms,
+                )
+            )
+        else:
+            self.idle_gpu_lease = None
+
+    def _is_idle_lease_yielded(self) -> bool:
+        return self.idle_gpu_lease is not None and self.idle_gpu_lease.is_yielded
+
     def init_idle_sleeper(self) -> None:
         if (
             self.ps.pp_rank == 0
@@ -727,6 +752,7 @@ class Scheduler(
                     self.ipc_channels.recv_from_tokenizer,
                     self.ipc_channels.recv_from_rpc,
                 ],
+                skip_empty_cache=self._is_idle_lease_yielded,
             )
         else:
             self.idle_sleeper = None
@@ -1495,6 +1521,9 @@ class Scheduler(
                 (ClearHiCacheReqInput, self.clear_hicache_storage_wrapped),
                 (AttachHiCacheStorageReqInput, self.attach_hicache_storage_wrapped),
                 (DetachHiCacheStorageReqInput, self.detach_hicache_storage_wrapped),
+                (AttachIdleLeaseReqInput, self.attach_idle_lease),
+                (DetachIdleLeaseReqInput, self.detach_idle_lease),
+                (GetIdleLeaseStatusReqInput, self.get_idle_lease_status),
                 (AbortReq, self.abort_request),
                 (OpenSessionReqInput, self.open_session),
                 (CloseSessionReqInput, self.close_session),
@@ -1716,6 +1745,11 @@ class Scheduler(
 
             # Launch the current batch
             if batch:
+                if self._is_idle_lease_yielded():
+                    assert self.idle_gpu_lease is not None
+                    self.idle_gpu_lease.acquire_before_work(
+                        device_module=self.device_module
+                    )
                 result = self.run_batch(batch)
                 self.process_batch_result(batch, result)
             else:
@@ -1724,7 +1758,10 @@ class Scheduler(
 
             # Update last_batch
             self.last_batch = batch
-            if envs.SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_BUSY.get():
+            if (
+                envs.SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_BUSY.get()
+                and not self._is_idle_lease_yielded()
+            ):
                 self.invariant_checker.self_check_during_busy()
 
     @DynamicGradMode()
@@ -1775,6 +1812,11 @@ class Scheduler(
 
             # Launch the current batch
             if batch:
+                if self._is_idle_lease_yielded():
+                    assert self.idle_gpu_lease is not None
+                    self.idle_gpu_lease.acquire_before_work(
+                        device_module=self.device_module
+                    )
                 batch_result = self.run_batch(batch)
                 # Fence result processing behind this forward's shared reads.
                 self._apply_war_barrier()
@@ -1798,7 +1840,10 @@ class Scheduler(
             # Update last_batch
             self.last_batch = batch
 
-            if envs.SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_BUSY.get():
+            if (
+                envs.SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_BUSY.get()
+                and not self._is_idle_lease_yielded()
+            ):
                 self.invariant_checker.self_check_during_busy()
 
     def is_disable_overlap_for_batch(
@@ -1950,6 +1995,11 @@ class Scheduler(
             stream_output=lambda *a, **kw: self.output_streamer.stream_output(*a, **kw),
             get_last_batch=lambda: self.last_batch,
             scripted_scheduler_hook=self.scripted_scheduler_hook,
+            on_reqs_received=(
+                self._on_reqs_received_idle_lease
+                if self.idle_gpu_lease is not None
+                else None
+            ),
         )
 
     def init_dp_attn_adapter(self) -> None:
@@ -3946,6 +3996,10 @@ class Scheduler(
         # Publish the idle state so /get_loads and DP balancing do not see stale load.
         self.publish_load_snapshot(force=True)
 
+        # Grant the idle GPU lease to an externally attached peer, if any.
+        if self.idle_gpu_lease is not None and self._idle_lease_cluster_attached:
+            self.idle_gpu_lease.release_on_idle(device_module=self.device_module)
+
         # sleep until next event
         self.maybe_sleep_on_idle()
 
@@ -4110,6 +4164,132 @@ class Scheduler(
             )
 
         return DetachHiCacheStorageReqOutput(success=False, message=msg)
+
+    def _gather_idle_lease_control_objects(self, local_obj: Any) -> List[Any]:
+        """Gather per-rank idle-lease objects across the exact control broadcast group."""
+        if self.server_args.enable_dp_attention and (
+            self.server_args.enable_dp_attention_local_control_broadcast
+            or self.server_args.is_ep_scale_joiner
+        ):
+            group = self.attn_tp_cpu_group
+            size = self.ps.attn_tp_size
+        else:
+            group = self.tp_cpu_group
+            size = self.ps.tp_size
+        if size <= 1 or group is None:
+            return [local_obj]
+        gathered: List[Any] = [None] * size
+        torch.distributed.all_gather_object(gathered, local_obj, group=group)
+        return gathered
+
+    def _on_reqs_received_idle_lease(self, recv_reqs: List) -> None:
+        if not self._idle_lease_cluster_attached:
+            return
+        if all(
+            isinstance(req, (GetIdleLeaseStatusReqInput, DetachIdleLeaseReqInput))
+            for req in recv_reqs
+        ):
+            return
+        self._acquire_idle_lease_before_work()
+
+    def _acquire_idle_lease_before_work(self) -> None:
+        lease = self.idle_gpu_lease
+        if lease is None or not self._idle_lease_cluster_attached:
+            return
+        lease.acquire_before_work(device_module=self.device_module)
+        fault_flags = self._gather_idle_lease_control_objects(lease.is_faulted)
+        if any(fault_flags):
+            lease.detach_after_peer_fault(
+                reason="Detached after idle GPU lease fault on sibling rank.",
+                device_module=self.device_module,
+            )
+            self._idle_lease_cluster_attached = False
+
+    def attach_idle_lease(
+        self, recv_req: AttachIdleLeaseReqInput
+    ) -> AttachIdleLeaseReqOutput:
+        if self.idle_gpu_lease is None:
+            return AttachIdleLeaseReqOutput(
+                success=False,
+                message="Idle GPU lease is not enabled.",
+                ranks=[],
+            )
+        ok, msg = self.idle_gpu_lease.attach(
+            socket_path=recv_req.socket_path,
+            busy_timeout_ms=recv_req.busy_timeout_ms,
+            kill_on_timeout=recv_req.kill_on_timeout,
+            peer_exit_wait_ms=recv_req.peer_exit_wait_ms,
+            device_module=self.device_module,
+        )
+        gathered = self._gather_idle_lease_control_objects(
+            (ok, msg, self.idle_gpu_lease.status().to_dict())
+        )
+        if all(item[0] for item in gathered):
+            self._idle_lease_cluster_attached = True
+            return AttachIdleLeaseReqOutput(
+                success=True,
+                message=f"Attached idle GPU lease across {len(gathered)} rank(s).",
+                ranks=[item[2] for item in gathered],
+            )
+        self.idle_gpu_lease.detach(device_module=self.device_module)
+        self._idle_lease_cluster_attached = False
+        errors = [item[1] for item in gathered if not item[0]]
+        rolled_back = self._gather_idle_lease_control_objects(
+            self.idle_gpu_lease.status().to_dict()
+        )
+        return AttachIdleLeaseReqOutput(
+            success=False,
+            message="; ".join(errors) or "Failed to attach idle GPU lease.",
+            ranks=rolled_back,
+        )
+
+    def detach_idle_lease(
+        self, recv_req: DetachIdleLeaseReqInput
+    ) -> DetachIdleLeaseReqOutput:
+        if self.idle_gpu_lease is None:
+            return DetachIdleLeaseReqOutput(
+                success=True,
+                message="Idle GPU lease is not enabled.",
+                ranks=[],
+            )
+        ok, msg = self.idle_gpu_lease.detach(device_module=self.device_module)
+        self._idle_lease_cluster_attached = False
+        gathered = self._gather_idle_lease_control_objects(
+            (ok, msg, self.idle_gpu_lease.status().to_dict())
+        )
+        return DetachIdleLeaseReqOutput(
+            success=all(item[0] for item in gathered),
+            message=f"Detached idle GPU lease across {len(gathered)} rank(s).",
+            ranks=[item[2] for item in gathered],
+        )
+
+    def get_idle_lease_status(
+        self, recv_req: GetIdleLeaseStatusReqInput
+    ) -> GetIdleLeaseStatusReqOutput:
+        if self.idle_gpu_lease is None:
+            return GetIdleLeaseStatusReqOutput(enabled=False, attached=False, ranks=[])
+        gathered = self._gather_idle_lease_control_objects(
+            self.idle_gpu_lease.status().to_dict()
+        )
+        if self._idle_lease_cluster_attached and any(s["faulted"] for s in gathered):
+            self.idle_gpu_lease.detach_after_peer_fault(
+                reason="Detached after idle GPU lease fault on sibling rank.",
+                device_module=self.device_module,
+            )
+            self._idle_lease_cluster_attached = False
+            gathered = self._gather_idle_lease_control_objects(
+                self.idle_gpu_lease.status().to_dict()
+            )
+        return GetIdleLeaseStatusReqOutput(
+            enabled=True,
+            attached=any(s["attached"] for s in gathered),
+            ranks=gathered,
+        )
+
+    def close_idle_gpu_lease(self) -> None:
+        if self.idle_gpu_lease is not None:
+            self.idle_gpu_lease.close()
+            self._idle_lease_cluster_attached = False
 
     def flush_cache(self, empty_cache: bool = True):
         """Flush memory pools (e.g., KV cache, Mamba cache) and optionally empty device allocator cache."""
@@ -4929,6 +5109,8 @@ def run_scheduler_process(
                 pass
     finally:
         if scheduler is not None:
+            # Best-effort teardown of any runtime-attached idle-GPU lease peer.
+            scheduler.close_idle_gpu_lease()
             # FPM has a background ZMQ publisher thread that needs explicit
             # teardown to flush queued metrics and close the socket cleanly.
             scheduler.metrics_reporter._shutdown_fpm()

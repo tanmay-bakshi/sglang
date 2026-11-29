@@ -15,6 +15,8 @@ from sglang.srt.managers.io_struct import (
     AddExternalCorpusReqOutput,
     AttachHiCacheStorageReqInput,
     AttachHiCacheStorageReqOutput,
+    AttachIdleLeaseReqInput,
+    AttachIdleLeaseReqOutput,
     ChecksumInfo,
     CheckWeightsReqInput,
     CheckWeightsReqOutput,
@@ -25,6 +27,8 @@ from sglang.srt.managers.io_struct import (
     DestroyWeightsUpdateGroupReqOutput,
     DetachHiCacheStorageReqInput,
     DetachHiCacheStorageReqOutput,
+    DetachIdleLeaseReqInput,
+    DetachIdleLeaseReqOutput,
     DumperControlReqInput,
     DumperControlReqOutput,
     ExpertDistributionReq,
@@ -32,6 +36,8 @@ from sglang.srt.managers.io_struct import (
     ExpertDistributionReqType,
     FlushCacheReqInput,
     FlushCacheReqOutput,
+    GetIdleLeaseStatusReqInput,
+    GetIdleLeaseStatusReqOutput,
     GetInternalStateReq,
     GetInternalStateReqOutput,
     GetWeightsByNameReqInput,
@@ -113,6 +119,9 @@ _COMMUNICATOR_SPECS = [
     ("clear_hicache_storage", ClearHiCacheReqOutput),
     ("attach_hicache_storage", AttachHiCacheStorageReqOutput),
     ("detach_hicache_storage", DetachHiCacheStorageReqOutput),
+    ("attach_idle_lease", AttachIdleLeaseReqOutput),
+    ("detach_idle_lease", DetachIdleLeaseReqOutput),
+    ("get_idle_lease_status", GetIdleLeaseStatusReqOutput),
     ("profile", ProfileReqOutput),
     ("get_internal_state", GetInternalStateReqOutput),
     ("set_internal_state", SetInternalStateReqOutput),
@@ -344,6 +353,50 @@ class TokenizerControlMixin:
                 hicache_storage_backend_extra_config=None,
             )
         return out
+
+    async def attach_idle_lease(
+        self: TokenizerManager,
+        obj: AttachIdleLeaseReqInput,
+    ) -> AttachIdleLeaseReqOutput:
+        """Attach an external idle-GPU lease peer across all scheduler ranks."""
+        self.auto_create_handle_loop()
+        results = await self.attach_idle_lease_communicator(obj)
+        all_success, all_message = FanOutCommunicator.merge_results(results)
+        ranks = [rank for r in results for rank in r.ranks]
+        return AttachIdleLeaseReqOutput(
+            success=all_success,
+            message=all_message,
+            ranks=ranks,
+        )
+
+    async def detach_idle_lease(
+        self: TokenizerManager,
+    ) -> DetachIdleLeaseReqOutput:
+        """Detach the attached idle-GPU lease peer across all scheduler ranks."""
+        self.auto_create_handle_loop()
+        results = await self.detach_idle_lease_communicator(DetachIdleLeaseReqInput())
+        all_success, all_message = FanOutCommunicator.merge_results(results)
+        ranks = [rank for r in results for rank in r.ranks]
+        return DetachIdleLeaseReqOutput(
+            success=all_success,
+            message=all_message,
+            ranks=ranks,
+        )
+
+    async def get_idle_lease_status(
+        self: TokenizerManager,
+    ) -> GetIdleLeaseStatusReqOutput:
+        """Query per-rank idle-GPU lease state across all scheduler ranks."""
+        self.auto_create_handle_loop()
+        results = await self.get_idle_lease_status_communicator(
+            GetIdleLeaseStatusReqInput()
+        )
+        ranks = [rank for r in results for rank in r.ranks]
+        return GetIdleLeaseStatusReqOutput(
+            enabled=all(r.enabled for r in results) if results else False,
+            attached=any(r.attached for r in results),
+            ranks=ranks,
+        )
 
     async def start_profile(
         self: TokenizerManager,

@@ -1632,6 +1632,45 @@ class DetachHiCacheStorageReqOutput(BaseReq, kw_only=True):
     message: str = ""
 
 
+class AttachIdleLeaseReqInput(BaseReq, kw_only=True):
+    """Dynamically attach an external idle-GPU lease peer at runtime."""
+
+    socket_path: str
+    busy_timeout_ms: Optional[int] = None
+    kill_on_timeout: bool = True
+    peer_exit_wait_ms: int = 200
+
+
+class AttachIdleLeaseReqOutput(BaseReq, kw_only=True):
+    success: bool
+    message: str = ""
+    ranks: List[Dict[str, Any]] = []
+
+
+class DetachIdleLeaseReqInput(BaseReq, kw_only=True):
+    """Dynamically detach the current idle-GPU lease peer at runtime."""
+
+    pass
+
+
+class DetachIdleLeaseReqOutput(BaseReq, kw_only=True):
+    success: bool
+    message: str = ""
+    ranks: List[Dict[str, Any]] = []
+
+
+class GetIdleLeaseStatusReqInput(BaseReq, kw_only=True):
+    """Inspect per-rank idle-GPU lease attachment and drain metrics."""
+
+    pass
+
+
+class GetIdleLeaseStatusReqOutput(BaseReq, kw_only=True):
+    enabled: bool
+    attached: bool
+    ranks: List[Dict[str, Any]] = []
+
+
 class PauseGenerationReqInput(BaseReq, kw_only=True):
     """
     Note that the PauseGenerationRequests is only supported in SGLang Server.

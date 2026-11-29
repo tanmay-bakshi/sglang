@@ -1,3 +1,5 @@
+from typing import Callable, Optional
+
 import zmq
 
 from sglang.srt.environ import envs
@@ -17,9 +19,15 @@ class IdleSleeper:
     data that needs handling immediately.
     """
 
-    def __init__(self, sockets):
+    def __init__(
+        self,
+        sockets,
+        *,
+        skip_empty_cache: Optional[Callable[[], bool]] = None,
+    ):
         self.poller = zmq.Poller()
         self.last_empty_time = real_time()
+        self.skip_empty_cache = skip_empty_cache
         for s in sockets:
             self.poller.register(s, zmq.POLLIN)
 
@@ -31,5 +39,7 @@ class IdleSleeper:
             self.empty_cache_interval > 0
             and real_time() - self.last_empty_time > self.empty_cache_interval
         ):
+            if self.skip_empty_cache is not None and self.skip_empty_cache():
+                return
             self.last_empty_time = real_time()
             current_platform.empty_cache()

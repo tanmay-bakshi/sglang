@@ -1193,6 +1193,21 @@ class ServerArgs:
     sleep_on_idle: A[bool, "Reduce CPU usage when sglang is idle.", NS("device")] = (
         False
     )
+    enable_idle_gpu_lease: A[
+        bool,
+        "Allow attaching an external idle-GPU lease peer over a local Unix socket at runtime.",
+        NS("device"),
+    ] = False
+    idle_lease_socket_dir: A[
+        Optional[str],
+        "Directory restricting Unix sockets accepted by /idle_lease/attach (defaults to /run/sglang-idle-lease).",
+        NS("device"),
+    ] = None
+    idle_lease_busy_timeout_ms: A[
+        int,
+        "Default timeout in milliseconds when reclaiming the GPU from an attached idle-GPU lease peer.",
+        NS("device"),
+    ] = 500
     use_ray: A[
         bool, "Use Ray actors for scheduler process management.", NS("device")
     ] = False
@@ -3476,6 +3491,7 @@ class ServerArgs:
         self._resolved_overrides = []
         self._handle_launch_instance_id()
         self._handle_api_key_configuration()
+        self._handle_idle_gpu_lease()
 
         if self.model_path.lower() in ["none", "dummy"]:
             return
@@ -3948,6 +3964,13 @@ class ServerArgs:
         if self.api_key_file is None:
             return
         self.api_key = self._read_api_key_file(self.api_key_file)
+
+    def _handle_idle_gpu_lease(self) -> None:
+        """Validate runtime idle-GPU lease arguments."""
+        if self.idle_lease_busy_timeout_ms <= 0:
+            raise ValueError(
+                "--idle-lease-busy-timeout-ms must be a positive integer."
+            )
 
     def _handle_ssl_validation(self):
         """Ensure SSL arguments are consistent and referenced files exist."""

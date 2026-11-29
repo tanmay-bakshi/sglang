@@ -770,6 +770,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self._validate_routed_dp_rank(obj)
 
         self._init_req_state(obj, request)
+        dispatched = False
         try:
             if self.server_args.language_only:
                 self._handle_epd_disaggregation_encode_request(obj)
@@ -790,20 +791,24 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     if obj.return_prompt_token_ids:
                         state.prompt_token_ids = list(tokenized_obj.input_ids)
                     self._send_one_request(tokenized_obj)
+                    dispatched = True
                     async for response in self._wait_one_response(obj, request):
                         yield response
                 else:
                     async for response in self._handle_batch_request(obj, request):
                         yield response
-        except Exception:
+        except BaseException:
             # _init_req_state created a rid_to_state entry per (sub-)request up
-            # front. The normal remover is the scheduler-response path
-            # (_handle_batch_output), so a failure *before* a request reaches the
-            # scheduler -- e.g. input-length validation rejecting an over-context
-            # request -- would otherwise leak those entries forever. Drop any that
-            # are still pending; entries already removed on the normal completion
-            # path are left untouched (pop is a no-op).
-            self._discard_pending_req_states(obj)
+            # front. On cancellation or error after dispatch (e.g. client
+            # disconnect closing the streaming generator), send AbortReq to the
+            # scheduler *before* popping rid_to_state so abort_request's
+            # membership check does not swallow the abort and leave the
+            # scheduler generating for an orphaned request.
+            is_background = isinstance(obj, GenerateReqInput) and obj.background
+            if dispatched and not is_background:
+                self._cancel_pending_requests(obj)
+            else:
+                self._discard_pending_req_states(obj)
             raise
 
     def _validate_routed_dp_rank(
@@ -2419,27 +2424,42 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Wait for all requests
         is_stream = hasattr(obj, "stream") and obj.stream
-        if not is_stream:
-            outputs = await asyncio.gather(*(gen.__anext__() for gen in generators))
-            yield outputs
-        else:
-            rid_to_index = {rid: i for i, rid in enumerate(rids)}
-            task_map = {asyncio.create_task(gen.__anext__()): gen for gen in generators}
-            while task_map:
-                done, _ = await asyncio.wait(
-                    task_map.keys(), return_when=asyncio.FIRST_COMPLETED
-                )
+        is_background = isinstance(obj, GenerateReqInput) and obj.background
+        try:
+            if not is_stream:
+                outputs = await asyncio.gather(*(gen.__anext__() for gen in generators))
+                yield outputs
+            else:
+                rid_to_index = {rid: i for i, rid in enumerate(rids)}
+                task_map = {
+                    asyncio.create_task(gen.__anext__()): gen for gen in generators
+                }
+                try:
+                    while task_map:
+                        done, _ = await asyncio.wait(
+                            task_map.keys(), return_when=asyncio.FIRST_COMPLETED
+                        )
 
-                for task in done:
-                    gen = task_map.pop(task)
-                    try:
-                        result = task.result()
-                        result["index"] = rid_to_index[result["meta_info"]["id"]]
-                        yield result
-                        new_task = asyncio.create_task(gen.__anext__())
-                        task_map[new_task] = gen
-                    except StopAsyncIteration:
-                        pass
+                        for task in done:
+                            gen = task_map.pop(task)
+                            try:
+                                result = task.result()
+                                result["index"] = rid_to_index[result["meta_info"]["id"]]
+                                yield result
+                                new_task = asyncio.create_task(gen.__anext__())
+                                task_map[new_task] = gen
+                            except StopAsyncIteration:
+                                pass
+                finally:
+                    for pending_task in task_map:
+                        pending_task.cancel()
+        except BaseException:
+            if not is_background:
+                for rid in rids:
+                    if rid in self.rid_to_state:
+                        self.abort_request(rid)
+                        self.rid_to_state.pop(rid, None)
+            raise
 
     def abort_request(self, rid: str = "", abort_all: bool = False):
         # Empty rid would startswith-match every request on the scheduler.
@@ -3813,6 +3833,22 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             rids = obj.rid
         for rid in rids:
             self.rid_to_state.pop(rid, None)
+
+    def _cancel_pending_requests(self, obj):
+        """Abort any still-pending requests in *obj* before removing rid_to_state.
+
+        Ordering matters: ``abort_request`` checks ``rid in self.rid_to_state``
+        when ``tokenizer_worker_num == 1``, so aborting before popping ensures
+        the scheduler receives ``AbortReq`` instead of continuing orphaned work.
+        """
+        if not hasattr(obj, "is_single") or obj.is_single:
+            rids = [obj.rid]
+        else:
+            rids = obj.rid
+        for rid in rids:
+            if rid in self.rid_to_state:
+                self.abort_request(rid)
+                self.rid_to_state.pop(rid, None)
 
     def _should_dispatch_to_encoder(
         self, obj: Union[GenerateReqInput, EmbeddingReqInput]

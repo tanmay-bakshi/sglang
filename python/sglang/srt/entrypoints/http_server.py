@@ -121,6 +121,7 @@ from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.managers.io_struct import (
     AbortReq,
     AttachHiCacheStorageReqInput,
+    AttachIdleLeaseReqInput,
     CheckWeightsReqInput,
     CloseSessionReqInput,
     ConfigureLoggingReq,
@@ -1686,6 +1687,76 @@ async def continue_generation(
     await _global_state.tokenizer_manager.continue_generation(obj)
     return ORJSONResponse(
         content={"message": "Generation continued successfully.", "status": "ok"},
+        status_code=200,
+    )
+
+
+@app.post("/idle_lease/attach")
+@auth_level(AuthLevel.ADMIN_OPTIONAL)
+async def attach_idle_lease(
+    obj: Annotated[AttachIdleLeaseReqInput, Body()], request: Request
+):
+    """Attach an external idle-GPU lease peer over a local Unix socket at runtime."""
+    if not _global_state.tokenizer_manager.server_args.enable_idle_gpu_lease:
+        return ORJSONResponse(
+            content={
+                "success": False,
+                "message": "Idle GPU lease is not enabled. Start the server with --enable-idle-gpu-lease.",
+                "ranks": [],
+            },
+            status_code=HTTPStatus.BAD_REQUEST,
+        )
+    ret = await _global_state.tokenizer_manager.attach_idle_lease(obj)
+    return ORJSONResponse(
+        content={
+            "success": ret.success,
+            "message": ret.message,
+            "ranks": ret.ranks,
+        },
+        status_code=200 if ret.success else HTTPStatus.BAD_REQUEST,
+    )
+
+
+@app.post("/idle_lease/detach")
+@auth_level(AuthLevel.ADMIN_OPTIONAL)
+async def detach_idle_lease(request: Request):
+    """Detach the currently attached idle-GPU lease peer at runtime."""
+    if not _global_state.tokenizer_manager.server_args.enable_idle_gpu_lease:
+        return ORJSONResponse(
+            content={
+                "success": True,
+                "message": "Idle GPU lease is not enabled.",
+                "ranks": [],
+            },
+            status_code=200,
+        )
+    ret = await _global_state.tokenizer_manager.detach_idle_lease()
+    return ORJSONResponse(
+        content={
+            "success": ret.success,
+            "message": ret.message,
+            "ranks": ret.ranks,
+        },
+        status_code=200 if ret.success else HTTPStatus.BAD_REQUEST,
+    )
+
+
+@app.get("/idle_lease/status")
+@auth_level(AuthLevel.ADMIN_OPTIONAL)
+async def get_idle_lease_status(request: Request):
+    """Inspect per-rank idle-GPU lease status and drain metrics."""
+    if not _global_state.tokenizer_manager.server_args.enable_idle_gpu_lease:
+        return ORJSONResponse(
+            content={"enabled": False, "attached": False, "ranks": []},
+            status_code=200,
+        )
+    ret = await _global_state.tokenizer_manager.get_idle_lease_status()
+    return ORJSONResponse(
+        content={
+            "enabled": ret.enabled,
+            "attached": ret.attached,
+            "ranks": ret.ranks,
+        },
         status_code=200,
     )
 
