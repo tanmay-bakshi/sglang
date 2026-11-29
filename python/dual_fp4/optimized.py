@@ -8,7 +8,29 @@ from dual_fp4.kernels import project as triton_project
 from dual_fp4.register_project import project_pair
 from dual_fp4.register_splitk import project_pair_splitk
 
-torch.ops.load_library(str(Path(__file__).with_name("dual_fp4_pack.so")))
+_PACK_LOADED = [False]
+
+
+def _ensure_pack_library_loaded() -> None:
+    if _PACK_LOADED[0]:
+        return
+    so_path = Path(__file__).with_name("dual_fp4_pack.so")
+    if so_path.is_file():
+        torch.ops.load_library(str(so_path))
+    else:
+        from torch.utils.cpp_extension import load
+
+        load(
+            "dual_fp4_pack",
+            sources=[str(Path(__file__).with_name("csrc") / "pack.cu")],
+            extra_cuda_cflags=["-O3", "--fmad=false", "--expt-relaxed-constexpr"],
+            is_python_module=False,
+        )
+    _PACK_LOADED[0] = True
+
+
+if Path(__file__).with_name("dual_fp4_pack.so").is_file():
+    _ensure_pack_library_loaded()
 
 
 def pack(
@@ -25,6 +47,7 @@ def pack(
     :param geglu: Evaluate and round tanh-GeGLU on the merged input.
     :returns: Alternating primary and correction rows, swizzled scales and inverse boosts.
     """
+    _ensure_pack_library_loaded()
     width = x.shape[1] // 2 if geglu else x.shape[1]
     threads = 256 if width == 5376 else 512
     return torch.ops.dual_fp4_cuda.pack(x, global_scale, inverse, geglu, threads)
