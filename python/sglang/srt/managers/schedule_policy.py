@@ -1169,7 +1169,7 @@ class PrefillAdder:
                 req.prefix_indices = torch.cat(
                     [
                         req.prefix_indices,
-                        load_back_result.new_full_device_indices,
+                        load_back_result.prefix_extension_indices,
                     ]
                 )
                 prefix_len = len(req.prefix_indices)

@@ -3889,7 +3889,7 @@ class UnifiedRadixCacheSuite:
         self.assertTrue(load_result.queued_any_component)
         self.assertGreater(load_result.full_tokens, 0)
         self.assertEqual(
-            len(torch.cat([req.prefix_indices, load_result.new_full_device_indices])),
+            len(torch.cat([req.prefix_indices, load_result.prefix_extension_indices])),
             len(tokens),
         )
         self.assertIsNotNone(leaf.component_data[ComponentType.MAMBA].value)
@@ -3933,7 +3933,17 @@ class UnifiedRadixCacheSuite:
 
         self.assertIs(cache.resolve_node_handle(load_result.restored_node), leaf)
         self.assertTrue(load_result.queued_any_component)
-        self.assertEqual(load_result.new_full_device_indices.numel(), 0)
+        self.assertTrue(
+            torch.equal(load_result.prefix_extension_indices, leaf_full)
+        )
+        self.assertEqual(
+            len(
+                torch.cat(
+                    [req.prefix_indices, load_result.prefix_extension_indices]
+                )
+            ),
+            len(tokens),
+        )
         self.assertEqual(load_result.full_tokens, 0)
         if aux == ComponentType.SWA:
             self.assertGreater(load_result.swa_tokens, 0)
@@ -3979,7 +3989,7 @@ class UnifiedRadixCacheSuite:
             )
         )
 
-        self.assertEqual(load_result.new_full_device_indices.numel(), 0)
+        self.assertEqual(load_result.prefix_extension_indices.numel(), 0)
         self.assertFalse(load_result.queued_any_component)
         self.assertIs(
             cache.resolve_node_handle(load_result.restored_node),
@@ -4026,7 +4036,7 @@ class UnifiedRadixCacheSuite:
                 )
             )
 
-        self.assertEqual(load_result.new_full_device_indices.numel(), 0)
+        self.assertEqual(load_result.prefix_extension_indices.numel(), 0)
         self.assertFalse(load_result.queued_any_component)
         self.assertIsNone(req.mamba_pool_idx)
         self.assertEqual(
@@ -4074,7 +4084,7 @@ class UnifiedRadixCacheSuite:
                 )
             )
 
-        self.assertEqual(load_result.new_full_device_indices.numel(), 0)
+        self.assertEqual(load_result.prefix_extension_indices.numel(), 0)
         self.assertFalse(load_result.queued_any_component)
         self.assertIsNone(req.mamba_pool_idx)
         self.assertEqual(

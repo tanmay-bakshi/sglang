@@ -144,7 +144,7 @@ class TestDecodeHiCacheTransferLifecycle(unittest.TestCase):
         )
         restored_node = object()
         result = LoadBackResult(
-            new_full_device_indices=torch.empty(0, dtype=torch.int64),
+            prefix_extension_indices=torch.empty(0, dtype=torch.int64),
             restored_node=restored_node,
             queued_any_component=True,
             full_tokens=0,
@@ -175,9 +175,9 @@ class TestDecodeHiCacheTransferLifecycle(unittest.TestCase):
             swa_host_tokens=2,
         )
         restored_node = object()
-        new_full_indices = torch.tensor([7, 8], dtype=torch.int64)
+        prefix_extension = torch.tensor([7, 8], dtype=torch.int64)
         result = LoadBackResult(
-            new_full_device_indices=new_full_indices,
+            prefix_extension_indices=prefix_extension,
             restored_node=restored_node,
             queued_any_component=True,
             full_tokens=2,
@@ -219,9 +219,9 @@ class TestDecodeHiCacheTransferLifecycle(unittest.TestCase):
             swa_host_tokens=0,
         )
         restored_node = object()
-        new_full_indices = torch.tensor([11, 12], dtype=torch.int64)
+        prefix_extension = torch.tensor([11, 12], dtype=torch.int64)
         result = LoadBackResult(
-            new_full_device_indices=new_full_indices,
+            prefix_extension_indices=prefix_extension,
             restored_node=restored_node,
             queued_any_component=False,
             full_tokens=2,
@@ -245,7 +245,7 @@ class TestDecodeHiCacheTransferLifecycle(unittest.TestCase):
         self.assertTrue(
             torch.equal(
                 decode_req.hicache_restored_kv_indices,
-                new_full_indices,
+                prefix_extension,
             )
         )
         tree_cache.ready_to_load_host_cache.assert_not_called()
@@ -258,7 +258,7 @@ class TestDecodeHiCacheTransferLifecycle(unittest.TestCase):
         )
         restored_node = object()
         result = LoadBackResult(
-            new_full_device_indices=torch.empty(0, dtype=torch.int64),
+            prefix_extension_indices=torch.empty(0, dtype=torch.int64),
             restored_node=restored_node,
             queued_any_component=False,
             full_tokens=0,
@@ -303,7 +303,7 @@ class TestDecodeHiCacheTransferLifecycle(unittest.TestCase):
             swa_host_tokens=2,
         )
         result = LoadBackResult(
-            new_full_device_indices=torch.empty(0, dtype=torch.int64),
+            prefix_extension_indices=torch.empty(0, dtype=torch.int64),
             restored_node=prefix_match.last_device_node,
             queued_any_component=False,
             full_tokens=0,
@@ -334,7 +334,7 @@ class TestDecodeHiCacheTransferLifecycle(unittest.TestCase):
             swa_host_tokens=0,
         )
         result = LoadBackResult(
-            new_full_device_indices=torch.tensor([21, 22], dtype=torch.int64),
+            prefix_extension_indices=torch.tensor([21, 22], dtype=torch.int64),
             restored_node=object(),
             queued_any_component=True,
             full_tokens=2,
@@ -368,7 +368,7 @@ class TestDecodeHiCacheTransferLifecycle(unittest.TestCase):
         abort_match.prefetch_registered = True
         abort_node = object()
         abort_result = LoadBackResult(
-            new_full_device_indices=torch.tensor([31, 32], dtype=torch.int64),
+            prefix_extension_indices=torch.tensor([31, 32], dtype=torch.int64),
             restored_node=abort_node,
             queued_any_component=False,
             full_tokens=2,
@@ -394,7 +394,7 @@ class TestDecodeHiCacheTransferLifecycle(unittest.TestCase):
         )
         restored_node = object()
         commit_result = LoadBackResult(
-            new_full_device_indices=torch.tensor([41, 42], dtype=torch.int64),
+            prefix_extension_indices=torch.tensor([41, 42], dtype=torch.int64),
             restored_node=restored_node,
             queued_any_component=False,
             full_tokens=2,
@@ -404,12 +404,14 @@ class TestDecodeHiCacheTransferLifecycle(unittest.TestCase):
         commit_harness = _TransferHarness(commit_cache)
         commit_req = _make_decode_request(commit_match, rid="commit")
         commit_req.hicache_restored_node = restored_node
-        commit_req.hicache_restored_kv_indices = commit_result.new_full_device_indices
+        commit_req.hicache_restored_kv_indices = (
+            commit_result.prefix_extension_indices
+        )
         commit_req.hicache_restore_status = HiCacheRestoreResult.READY
         expected_prefix_indices = torch.cat(
             [
                 commit_match.prefix_indices,
-                commit_result.new_full_device_indices,
+                commit_result.prefix_extension_indices,
             ]
         )
 

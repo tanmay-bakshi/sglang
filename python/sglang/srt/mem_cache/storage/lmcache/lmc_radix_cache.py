@@ -314,7 +314,7 @@ class LMCRadixCache(RadixCache):
             # retrieve_kv). release_pending is idempotent on locks_held.
             self.lmcache_connector.release_pending(req.rid)
             return LoadBackResult(
-                new_full_device_indices=torch.empty(
+                prefix_extension_indices=torch.empty(
                     (0,), dtype=torch.int64, device=self.device
                 ),
                 restored_node=last_node,
@@ -324,7 +324,7 @@ class LMCRadixCache(RadixCache):
             )
         new_indices, restored_node = result
         return LoadBackResult(
-            new_full_device_indices=new_indices,
+            prefix_extension_indices=new_indices,
             restored_node=restored_node,
             queued_any_component=False,
             full_tokens=len(new_indices),

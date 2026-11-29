@@ -2,11 +2,14 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import torch
+
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefResult,
     IncLockRefResult,
+    LoadBackResult,
 )
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.srt.utils.common import Range
@@ -115,6 +118,64 @@ class TestPrefillAdder(CustomTestCase):
         )
         defaults.update(kwargs)
         return PrefillAdder(**defaults)
+
+    def test_host_restore_extends_prefix_before_admission_accounting(self) -> None:
+        """Use the restored prefix for protection and prefill budgeting."""
+
+        self.mock_token_allocator.available_size.return_value = 100
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.is_tree_cache.return_value = False
+        old_node = object()
+        restored_node = object()
+        initial_prefix = torch.tensor([10, 11], dtype=torch.int64)
+        extension = torch.tensor([12, 13], dtype=torch.int64)
+        self.mock_tree_cache.init_load_back.return_value = LoadBackResult(
+            prefix_extension_indices=extension,
+            restored_node=restored_node,
+            queued_any_component=True,
+            full_tokens=0,
+            swa_tokens=2,
+        )
+
+        req = self.create_mock_req("host-restore", 0, 0)
+        req.prefix_indices = initial_prefix
+        req.full_untruncated_fill_ids = list(range(6))
+        req.host_hit_length = len(extension)
+        req.last_node = old_node
+        req.best_match_node = object()
+        req.sampling_params = SimpleNamespace(max_new_tokens=0, ignore_eos=False)
+        req.needs_host_load_back.return_value = True
+        req.set_extend_range = MagicMock(
+            side_effect=lambda start, end: setattr(
+                req,
+                "extend_range",
+                Range(start, end),
+            )
+        )
+        adder = self.create_adder(
+            self.create_running_batch(),
+            rem_input_tokens=100,
+        )
+
+        result = adder.add_one_req(
+            req,
+            has_chunked_req=False,
+            truncation_align_size=None,
+        )
+
+        self.assertIs(result, AddReqResult.CONTINUE)
+        self.assertTrue(
+            torch.equal(
+                req.prefix_indices,
+                torch.cat([initial_prefix, extension]),
+            )
+        )
+        self.assertIs(req.last_node, restored_node)
+        self.assertEqual(req.cache_protected_len, 4)
+        self.assertEqual(req.extend_range, Range(4, 6))
+        self.assertEqual(adder.log_hit_tokens, 4)
+        self.assertEqual(adder.log_input_tokens, 2)
+        self.assertEqual(adder.rem_input_tokens, 98)
 
     def test_preempt_success_high_priority_values_first(self):
         params = [

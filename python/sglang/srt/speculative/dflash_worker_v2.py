@@ -17,6 +17,7 @@ from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.distributed import get_tp_group
 from sglang.srt.distributed.parallel_state_wrapper import ParallelState
 from sglang.srt.environ import envs
+from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import GenerationBatchResult
 from sglang.srt.managers.tp_worker import TpModelWorker
@@ -31,6 +32,7 @@ from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
     BaseCudaGraphRunner,
 )
 from sglang.srt.model_executor.runner.eager_runner import EagerRunner
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
@@ -186,6 +188,13 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         self._warned_sampling_fallback = False
         self._logged_first_verify = False
+        # The ranks that run one scheduler decision stream; every token they
+        # commit must be identical (same group the target Sampler syncs on).
+        self._decision_group = (
+            get_parallel().attn_tp_group
+            if is_dp_attention_enabled()
+            else get_tp_group()
+        )
 
         bundle = build_draft_tp_worker(
             server_args=server_args,
@@ -1395,6 +1404,26 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._new_seq_lens_bufs[slot][:bs],
         )
 
+    def _agree_verify_decision(
+        self, accept_len: torch.Tensor, bonus: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Commit decision-group rank 0's stochastic verify result on every rank.
+
+        Each TP rank runs its own scheduler and derives sequence lengths, finish
+        events, radix-tree keys and later prefix matches from the tokens it
+        commits here, so all ranks must commit identical tokens. The stochastic
+        verify renormalizes target probabilities with kernels that are not
+        bitwise deterministic (batches mixing top-k/top-p settings take the dense
+        renorm path), so without this broadcast ranks can accept different
+        drafts or bonus tokens; a later prefill then matches different prefix
+        lengths per rank and the mismatched TP collectives deadlock the GPUs.
+        """
+        if self._decision_group.world_size == 1:
+            return accept_len, bonus
+        decision = torch.stack((accept_len.to(torch.int64), bonus.to(torch.int64)))
+        self._decision_group.broadcast(decision, src=0)
+        return decision[0].to(accept_len.dtype), decision[1].to(bonus.dtype)
+
     def _validate_phase1_sampling_support(self, batch: ScheduleBatch) -> None:
         sampling_info = batch.sampling_info
         if sampling_info is None or sampling_info.is_all_greedy:
@@ -1795,6 +1824,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     max_top_k=draft_input.max_top_k,
                     uniform_top_k_value=draft_input.uniform_top_k_value,
                 )
+                accept_len, bonus = self._agree_verify_decision(accept_len, bonus)
                 commit_lens = accept_len.to(torch.int32) + 1  # [bs]
                 out_tokens = torch.empty(
                     (bs, int(self.block_size)), dtype=torch.int64, device=device

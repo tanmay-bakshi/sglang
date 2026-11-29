@@ -794,10 +794,33 @@ def build_dflash_verify_target_probs(
 
 
 def validate_dflash_request(req: Req, enable_overlap: bool) -> Optional[str]:
+    """Validate request features against DFlash's behavioral contract.
+
+    :param req: Request entering the common scheduler admission path.
+    :param enable_overlap: Whether overlap scheduling is enabled.
+    :returns: A refusal message, or ``None`` when the request is supported.
+    """
     if req.return_logprob:
         return "DFLASH speculative decoding does not support return_logprob yet."
 
     if enable_overlap and req.return_hidden_states:
         return "DFLASH speculative decoding does not support return_hidden_states yet."
+
+    sampling_params = req.sampling_params
+    unsupported_penalties: list[str] = []
+    if sampling_params.frequency_penalty != 0.0:
+        unsupported_penalties.append("frequency_penalty")
+    if sampling_params.presence_penalty != 0.0:
+        unsupported_penalties.append("presence_penalty")
+    if sampling_params.repetition_penalty != 1.0:
+        unsupported_penalties.append("repetition_penalty")
+    if sampling_params.min_new_tokens != 0:
+        unsupported_penalties.append("min_new_tokens")
+    if len(unsupported_penalties) > 0:
+        joined_penalties = ", ".join(unsupported_penalties)
+        return (
+            "DFLASH speculative decoding does not support non-default token "
+            f"penalties yet: {joined_penalties}."
+        )
 
     return None

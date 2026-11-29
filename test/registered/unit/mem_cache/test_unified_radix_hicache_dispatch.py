@@ -421,7 +421,10 @@ class TestUnifiedLoadBackResult(unittest.TestCase):
 
     @classmethod
     def _restore(
-        cls, full_physical_tokens: int, swa_physical_tokens: int
+        cls,
+        full_physical_tokens: int,
+        swa_physical_tokens: int,
+        prefix_extension_indices: torch.Tensor | None = None,
     ) -> tuple[
         LoadBackResult,
         UnifiedRadixCache,
@@ -432,6 +435,8 @@ class TestUnifiedLoadBackResult(unittest.TestCase):
 
         :param full_physical_tokens: Physical full-KV indices in the transfer.
         :param swa_physical_tokens: Physical SWA indices in the transfer.
+        :param prefix_extension_indices: Full-KV indices made usable by the
+            completed component restoration.
         :returns: Public result, cache, and queued full/SWA transfers.
         """
 
@@ -459,6 +464,11 @@ class TestUnifiedLoadBackResult(unittest.TestCase):
         tree_core.empty_match_result = SimpleNamespace(
             device_indices=torch.empty((0,), dtype=torch.int64)
         )
+        if prefix_extension_indices is None:
+            prefix_extension_indices = torch.arange(
+                full_physical_tokens, dtype=torch.int64
+            )
+        tree_core.collect_full_device_indices.return_value = prefix_extension_indices
         cache.tree_core = tree_core
 
         controller = MagicMock()
@@ -517,12 +527,24 @@ class TestUnifiedLoadBackResult(unittest.TestCase):
         )
         return result, cache, kv_transfer, swa_transfer
 
-    def test_full_and_swa_result_uses_queued_physical_sizes(self) -> None:
-        result, cache, kv_transfer, swa_transfer = self._restore(6, 4)
+    def test_mixed_full_and_swa_result_separates_prefix_from_dma_sizes(self) -> None:
+        """Keep logical prefix coverage separate from physical transfer counts."""
+
+        expected_extension = torch.tensor(
+            [101, 102, 103, 104, 201, 202, 203, 204],
+            dtype=torch.int64,
+        )
+        result, cache, kv_transfer, swa_transfer = self._restore(
+            6,
+            4,
+            expected_extension,
+        )
 
         self.assertTrue(result.queued_any_component)
         self.assertEqual(result.restored_node, self._BEST_NODE)
-        self.assertEqual(result.new_full_device_indices.numel(), 6)
+        self.assertTrue(
+            torch.equal(result.prefix_extension_indices, expected_extension)
+        )
         self.assertEqual(result.full_tokens, 6)
         self.assertEqual(result.swa_tokens, 4)
         self.assertIsNotNone(kv_transfer.device_indices)
@@ -530,14 +552,26 @@ class TestUnifiedLoadBackResult(unittest.TestCase):
         self.assertIsNotNone(swa_transfer.device_indices)
         self.assertEqual(kv_transfer.device_indices.numel(), 6)
         self.assertEqual(swa_transfer.device_indices.numel(), 4)
-        cache.tree_core.collect_full_device_indices.assert_not_called()
+        cache.tree_core.collect_full_device_indices.assert_called_once_with(
+            self._BEST_NODE,
+            self._OLD_DEVICE_NODE,
+        )
 
-    def test_swa_only_result_restores_node_without_new_full_indices(self) -> None:
-        result, cache, kv_transfer, swa_transfer = self._restore(0, 4)
+    def test_swa_only_result_returns_newly_usable_full_prefix(self) -> None:
+        """Return resident Full indices made usable by an SWA-only load."""
+
+        expected_extension = torch.tensor([301, 302, 303], dtype=torch.int64)
+        result, cache, kv_transfer, swa_transfer = self._restore(
+            0,
+            4,
+            expected_extension,
+        )
 
         self.assertTrue(result.queued_any_component)
         self.assertEqual(result.restored_node, self._BEST_NODE)
-        self.assertEqual(result.new_full_device_indices.numel(), 0)
+        self.assertTrue(
+            torch.equal(result.prefix_extension_indices, expected_extension)
+        )
         self.assertEqual(result.full_tokens, 0)
         self.assertEqual(result.swa_tokens, 4)
         self.assertIsNotNone(kv_transfer.device_indices)
@@ -545,7 +579,43 @@ class TestUnifiedLoadBackResult(unittest.TestCase):
         self.assertIsNotNone(swa_transfer.device_indices)
         self.assertEqual(kv_transfer.device_indices.numel(), 0)
         self.assertEqual(swa_transfer.device_indices.numel(), 4)
+        cache.tree_core.collect_full_device_indices.assert_called_once_with(
+            self._BEST_NODE,
+            self._OLD_DEVICE_NODE,
+        )
+
+    def test_full_only_result_returns_loaded_prefix_extension(self) -> None:
+        """Return the loaded Full span when no auxiliary component participates."""
+
+        expected_extension = torch.tensor([401, 402, 403], dtype=torch.int64)
+        result, cache, kv_transfer, swa_transfer = self._restore(
+            3,
+            0,
+            expected_extension,
+        )
+
+        self.assertTrue(result.queued_any_component)
+        self.assertTrue(
+            torch.equal(result.prefix_extension_indices, expected_extension)
+        )
+        self.assertEqual(result.full_tokens, 3)
+        self.assertEqual(result.swa_tokens, 0)
+        self.assertEqual(kv_transfer.device_indices.numel(), 3)
+        self.assertIsNone(swa_transfer)
+
+    def test_already_valid_prefix_returns_no_extension_or_transfer(self) -> None:
+        """Leave an already valid prefix untouched without queuing work."""
+
+        result, cache, _, _ = self._restore(0, 0)
+
+        self.assertFalse(result.queued_any_component)
+        self.assertEqual(result.restored_node, self._OLD_DEVICE_NODE)
+        self.assertEqual(result.prefix_extension_indices.numel(), 0)
+        self.assertEqual(result.full_tokens, 0)
+        self.assertEqual(result.swa_tokens, 0)
+        cache.tree_core.build_load_back_spec.assert_not_called()
         cache.tree_core.collect_full_device_indices.assert_not_called()
+        cache.cache_controller.load.assert_not_called()
 
 
 if __name__ == "__main__":

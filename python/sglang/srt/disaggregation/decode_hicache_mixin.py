@@ -327,9 +327,9 @@ class DecodeHiCacheTransferMixin:
             original_full_tokens:promised_full_tokens
         ]
         full_tokens_needed = promised_full_tokens - original_full_tokens
-        new_full_indices = load_back_result.new_full_device_indices
+        prefix_extension_indices = load_back_result.prefix_extension_indices
         restored_full_indices = torch.cat(
-            [concurrently_restored_indices, new_full_indices]
+            [concurrently_restored_indices, prefix_extension_indices]
         )[:full_tokens_needed]
 
         swa_tokens_needed = (

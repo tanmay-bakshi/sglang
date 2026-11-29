@@ -1381,7 +1381,7 @@ class HiRadixCache(RadixCache):
                     f"loading back {len(loading_values)} tokens for node {last_node.id}"
                 )
                 return LoadBackResult(
-                    new_full_device_indices=loading_values,
+                    prefix_extension_indices=loading_values,
                     restored_node=last_node,
                     queued_any_component=True,
                     full_tokens=len(loading_values),
@@ -1392,7 +1392,7 @@ class HiRadixCache(RadixCache):
                 last_node = last_node.parent
 
         return LoadBackResult(
-            new_full_device_indices=self._empty_match_result.device_indices,
+            prefix_extension_indices=self._empty_match_result.device_indices,
             restored_node=last_node,
             queued_any_component=False,
             full_tokens=0,

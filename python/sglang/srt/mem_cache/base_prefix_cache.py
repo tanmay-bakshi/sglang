@@ -165,14 +165,15 @@ class InitLoadBackParams:
 class LoadBackResult:
     """Result of preparing a host-to-device cache restoration.
 
-    :ivar new_full_device_indices: Newly allocated full-KV device indices.
+    :ivar prefix_extension_indices: Full-KV device indices that extend the
+        request's previously usable prefix after restoration.
     :ivar restored_node: Deepest cache node restored to device residency.
     :ivar queued_any_component: Whether an asynchronous component transfer was queued.
     :ivar full_tokens: Number of full-KV tokens restored by this operation.
     :ivar swa_tokens: Number of sliding-window tokens restored by this operation.
     """
 
-    new_full_device_indices: torch.Tensor
+    prefix_extension_indices: torch.Tensor
     restored_node: Any
     queued_any_component: bool
     full_tokens: int

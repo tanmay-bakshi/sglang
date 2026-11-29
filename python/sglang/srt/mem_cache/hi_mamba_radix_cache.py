@@ -363,7 +363,7 @@ class HiMambaRadixCache(MambaRadixCache):
                     f"loading back {len(loading_values)} tokens for node {last_node.id}"
                 )
                 return LoadBackResult(
-                    new_full_device_indices=loading_values,
+                    prefix_extension_indices=loading_values,
                     restored_node=last_node,
                     queued_any_component=True,
                     full_tokens=len(loading_values),
@@ -376,7 +376,7 @@ class HiMambaRadixCache(MambaRadixCache):
                 last_node = last_node.parent
 
         return LoadBackResult(
-            new_full_device_indices=torch.empty(
+            prefix_extension_indices=torch.empty(
                 (0,), dtype=torch.int64, device=self.device
             ),
             restored_node=last_node,

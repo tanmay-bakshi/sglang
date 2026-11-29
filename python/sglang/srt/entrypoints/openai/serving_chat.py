@@ -25,6 +25,7 @@ from fastapi.responses import ORJSONResponse, StreamingResponse
 from jsonschema import Draft202012Validator, SchemaError
 
 from sglang.srt.entrypoints.openai import encoding_dsv4, encoding_dsv32
+from sglang.srt.entrypoints.openai.gemma4_prompt_renderer import Gemma4PromptRenderer
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionRequest,
     ChatCompletionResponse,
@@ -47,6 +48,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     ToolChoice,
     TopLogprob,
 )
+from sglang.srt.entrypoints.openai.segment_prompt_encoder import SegmentPromptEncoder
 from sglang.srt.entrypoints.openai.serving_base import OpenAIServingBase
 from sglang.srt.entrypoints.openai.sse_utils import build_sse_content
 from sglang.srt.entrypoints.openai.usage_processor import UsageProcessor
@@ -257,6 +259,86 @@ class OpenAIServingChat(OpenAIServingBase):
             )
         except Exception:
             self._tokenizer_auto_adds_specials = True
+
+        self._segment_prompt_encoder = (
+            SegmentPromptEncoder.create(self.tokenizer_manager.tokenizer)
+            if self.is_gemma4
+            else None
+        )
+        self._prompt_renderer = (
+            Gemma4PromptRenderer.create(self.tokenizer_manager.tokenizer)
+            if self.is_gemma4
+            else None
+        )
+
+    def _render_prompt(
+        self,
+        messages: List[Dict[str, Any]],
+        tools: Optional[List[Dict]],
+        template_kwargs: Dict[str, Any],
+    ) -> str:
+        """Render the chat template with a generation prompt.
+
+        :param messages: Messages prepared for the chat template.
+        :param tools: Tool declarations prepared for the chat template.
+        :param template_kwargs: Extra keyword arguments for the chat template.
+        :returns: Rendered prompt text.
+        """
+        if self._prompt_renderer is not None:
+            rendered_prompt = self._prompt_renderer.render(
+                messages, tools, template_kwargs
+            )
+            if rendered_prompt is not None:
+                return rendered_prompt
+        return self.tokenizer_manager.tokenizer.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=True,
+            tools=tools,
+            return_dict=False,
+            **template_kwargs,
+        )
+
+    def _encode_rendered_prompt(self, rendered_prompt: str) -> List[int]:
+        """Encode a rendered chat prompt, which already carries its special tokens.
+
+        :param rendered_prompt: Output of the chat template.
+        :returns: Prompt token ids without tokenizer-added special tokens.
+        """
+        if self._segment_prompt_encoder is not None:
+            return self._segment_prompt_encoder.encode(rendered_prompt)
+        # Tokenizers that add no specials on their own skip the kwarg so slow
+        # ones (e.g. Kimi's TikTokenTokenizer) stay on their fast internal path.
+        encode_kwargs = (
+            {"add_special_tokens": False} if self._tokenizer_auto_adds_specials else {}
+        )
+        return self.tokenizer_manager.tokenizer.encode(rendered_prompt, **encode_kwargs)
+
+    def _render_prompt_with_tool_fallback(
+        self,
+        messages: List[Dict[str, Any]],
+        tools: Optional[List[Dict]],
+        template_kwargs: Dict[str, Any],
+    ) -> str:
+        """Render a prompt, retrying templates that require flat tool declarations.
+
+        :param messages: Messages prepared for the chat template.
+        :param tools: OpenAI-shaped tool declarations prepared for the template.
+        :param template_kwargs: Extra keyword arguments for the chat template.
+        :returns: Rendered prompt text.
+        :raises ValueError: If neither supported tool shape renders successfully.
+        """
+        try:
+            return self._render_prompt(messages, tools, template_kwargs)
+        except (jinja2.TemplateError, TypeError) as template_error:
+            if tools is None or len(tools) == 0:
+                raise ValueError(str(template_error)) from template_error
+
+        flat_tools = [tool.get("function", tool) for tool in tools]
+        try:
+            return self._render_prompt(messages, flat_tools, template_kwargs)
+        except (jinja2.TemplateError, TypeError) as template_error:
+            raise ValueError(str(template_error)) from template_error
 
     def _handle_last_assistant_message(
         self,
@@ -708,15 +790,23 @@ class OpenAIServingChat(OpenAIServingBase):
         if request.input_ids is not None:
             prompt_kwargs = {"input_ids": processed_messages.prompt_ids}
         elif is_multimodal:
-            # Standard VLMs render a text prompt (with placeholder strings) for the MM
-            # processor to tokenize. Inkling's custom encoder instead produces pre-rendered
-            # input_ids with single placeholders; pass those through so the MM processor
-            # expands them rather than re-tokenizing an empty prompt. Gated on the Inkling
-            # encoding spec so every other model keeps the standard text path.
-            if (
+            # The MM processor tokenizes a text prompt so it can expand media placeholder
+            # strings. Two kinds of request already hold their final ids and skip that
+            # text round trip: a request without media has no placeholders to expand,
+            # and Inkling's custom encoder emits ids with single placeholders that the
+            # MM processor expands in place.
+            has_media = (
+                processed_messages.image_data is not None
+                or processed_messages.video_data is not None
+                or processed_messages.audio_data is not None
+            )
+            has_prompt_ids = (
+                isinstance(processed_messages.prompt_ids, list)
+                and len(processed_messages.prompt_ids) > 0
+            )
+            if has_prompt_ids and (
                 self.chat_encoding_spec == "inkling"
-                and isinstance(processed_messages.prompt_ids, list)
-                and processed_messages.prompt_ids
+                or (self.is_gemma4 and not has_media)
             ):
                 prompt_kwargs = {"input_ids": processed_messages.prompt_ids}
             else:
@@ -1036,55 +1126,10 @@ class OpenAIServingChat(OpenAIServingBase):
                         request.reasoning_effort,
                     )
 
-            # Split apply_chat_template(tokenize=True) into render + encode so we
-            # can skip add_special_tokens=False on tokenizers that don't auto-add
-            # specials (Kimi-like, OpenAI-chat analogue of #25265). Chat
-            # templates already include role/special tokens, so the encode must
-            # avoid double BOS on tokenizers that would add it.
-            encode_kwargs = (
-                {"add_special_tokens": False}
-                if self._tokenizer_auto_adds_specials
-                else {}
+            rendered_prompt = self._render_prompt_with_tool_fallback(
+                openai_compatible_messages, tools, extra_template_kwargs
             )
-            try:
-                rendered_prompt = self.tokenizer_manager.tokenizer.apply_chat_template(
-                    openai_compatible_messages,
-                    tokenize=False,
-                    add_generation_prompt=True,
-                    tools=tools,
-                    return_dict=False,
-                    **extra_template_kwargs,
-                )
-                prompt_ids = self.tokenizer_manager.tokenizer.encode(
-                    rendered_prompt, **encode_kwargs
-                )
-            except Exception:
-                # If the first attempt fails, try with flat function-only format.
-                # Some templates (e.g. Mistral) expect tools without the OpenAI wrapper.
-                tools = (
-                    [t["function"] if "function" in t else t for t in tools]
-                    if tools
-                    else None
-                )
-                try:
-                    rendered_prompt = (
-                        self.tokenizer_manager.tokenizer.apply_chat_template(
-                            openai_compatible_messages,
-                            tokenize=False,
-                            add_generation_prompt=True,
-                            tools=tools,
-                            return_dict=False,
-                            **extra_template_kwargs,
-                        )
-                    )
-                    prompt_ids = self.tokenizer_manager.tokenizer.encode(
-                        rendered_prompt, **encode_kwargs
-                    )
-                except (jinja2.TemplateError, TypeError) as template_error:
-                    # Template errors (e.g., from raise_exception in Jinja templates)
-                    # and TypeError (e.g., tojson filter on Jinja2 Undefined variables)
-                    # should be treated as client errors (400 BadRequest)
-                    raise ValueError(str(template_error)) from template_error
+            prompt_ids = self._encode_rendered_prompt(rendered_prompt)
 
             # Append assistant prefix if continue_final_message is enabled
             if assistant_prefix:
@@ -1092,7 +1137,10 @@ class OpenAIServingChat(OpenAIServingBase):
                     prompt_ids, assistant_prefix
                 )
 
-            if is_multimodal:
+            has_media = (
+                len(image_data) > 0 or len(video_data) > 0 or len(audio_data) > 0
+            )
+            if is_multimodal and (has_media or not self.is_gemma4):
                 prompt = self.tokenizer_manager.tokenizer.decode(prompt_ids)
 
         stop = request.stop

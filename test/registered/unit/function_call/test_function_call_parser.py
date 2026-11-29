@@ -4878,11 +4878,14 @@ class TestGemma4Detector(unittest.TestCase):
         self.assertEqual(result.normal_text, text)
         self.assertEqual(len(result.calls), 0)
 
-    def test_detect_and_parse_unknown_tool_index(self):
+    def test_detect_and_parse_unknown_tool_is_structured(self):
         text = '<|tool_call>call:unknown_func{arg:<|"|>val<|"|>}<tool_call|>'
         result = self.detector.detect_and_parse(text, self.tools)
+        self.assertEqual(result.normal_text, "")
         self.assertEqual(len(result.calls), 1)
-        self.assertEqual(result.calls[0].tool_index, -1)
+        self.assertEqual(result.calls[0].tool_index, 0)
+        self.assertEqual(result.calls[0].name, "unknown_func")
+        self.assertEqual(json.loads(result.calls[0].parameters), {"arg": "val"})
 
     def test_detect_and_parse_nested_object(self):
         text = '<|tool_call>call:get_weather{location:<|"|>Tokyo<|"|>,details:{temp:25,unit:<|"|>celsius<|"|>}}<tool_call|>'

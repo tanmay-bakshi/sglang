@@ -129,12 +129,10 @@ class _OngoingLoadBack(NamedTuple):
 class _QueuedLoadBackResult:
     """Describes the component payload accepted by the load controller.
 
-    :ivar new_full_device_indices: Newly allocated full-KV device indices.
     :ivar full_tokens: Physical full-KV tokens queued for copying.
     :ivar swa_tokens: Physical SWA tokens queued for copying.
     """
 
-    new_full_device_indices: torch.Tensor
     full_tokens: int
     swa_tokens: int
 
@@ -1082,7 +1080,6 @@ class UnifiedRadixCache(BasePrefixCache):
         )
 
         return _QueuedLoadBackResult(
-            new_full_device_indices=device_indices,
             full_tokens=full_tokens,
             swa_tokens=swa_tokens,
         )
@@ -1906,6 +1903,12 @@ class UnifiedRadixCache(BasePrefixCache):
         ):
             load_result = self.load_back(best_match_node_id, mem_quota, req=req)
             if load_result is not None:
+                # An auxiliary-only load can make resident Full KV usable past
+                # the old component-consensus boundary without allocating it.
+                prefix_extension_indices = self.tree_core.collect_full_device_indices(
+                    best_match_node_id,
+                    last_best_match_device_node_id,
+                )
                 logger.debug(
                     "init_load_back queued full=%d swa=%d tokens for node %d",
                     load_result.full_tokens,
@@ -1913,7 +1916,7 @@ class UnifiedRadixCache(BasePrefixCache):
                     best_match_node_id,
                 )
                 return LoadBackResult(
-                    new_full_device_indices=load_result.new_full_device_indices,
+                    prefix_extension_indices=prefix_extension_indices,
                     restored_node=best_match_node_id,
                     queued_any_component=True,
                     full_tokens=load_result.full_tokens,
@@ -1921,7 +1924,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
 
         return LoadBackResult(
-            new_full_device_indices=self.tree_core.empty_match_result.device_indices,
+            prefix_extension_indices=self.tree_core.empty_match_result.device_indices,
             restored_node=last_best_match_device_node_id,
             queued_any_component=False,
             full_tokens=0,

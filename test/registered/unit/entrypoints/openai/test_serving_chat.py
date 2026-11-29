@@ -19,6 +19,8 @@ from unittest.mock import Mock, patch
 
 import jinja2
 from fastapi import Request
+from openai.lib.streaming.chat import ChatCompletionStreamState
+from openai.types.chat import ChatCompletionChunk
 
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionRequest,
@@ -35,6 +37,16 @@ from sglang.srt.utils import get_or_create_event_loop
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+
+
+_RECORDED_MIXED_GEMMA4_TEXT = (
+    "<|tool_call>call:broadcast_piecemeal_outbox{conversation_epoch:5,"
+    'sentence:<|"|>I can certainly do that. Let me check if this number can '
+    'receive the link.<|"|>,user_turn_index:5}<tool_call|>'
+    "<|tool_call>call:communication.send_prepared_text_message{"
+    'draft_id:<|"|>txt_f82ade963cd84e0f<|"|>,use_call_origin:true}'
+    "<tool_call|>"
+)
 
 
 class _MockTokenizerManager:
@@ -1234,6 +1246,237 @@ class ServingChatTestCase(unittest.TestCase):
             payload = json.loads(line[len("data: ") :])
             tool_calls = payload["choices"][0]["delta"]["tool_calls"]
             self.assertEqual(tool_calls[0]["id"], "functions.get_weather:1")
+
+    def test_gemma4_streaming_calls_assemble_in_official_client(self) -> None:
+        """Keep response-local indices and IDs across the serving boundary."""
+        self.chat.tool_call_parser = "gemma4"
+        request = ChatCompletionRequest(
+            model="fixture",
+            messages=[{"role": "user", "content": "Exercise public tool calls."}],
+            tools=[
+                {
+                    "type": "function",
+                    "function": {"name": "beta", "parameters": {"type": "object"}},
+                },
+                {
+                    "type": "function",
+                    "function": {"name": "alpha", "parameters": {"type": "object"}},
+                },
+            ],
+            stream=True,
+        )
+        text = (
+            '<|tool_call>call:alpha{value:<|"|>first<|"|>}<tool_call|>'
+            '<|tool_call>call:beta{value:<|"|>middle<|"|>}<tool_call|>'
+            '<|tool_call>call:alpha{value:<|"|>last<|"|>}<tool_call|>'
+        )
+        boundaries = [1, 4, 11, 19, 31, 46, 63, 82, 101, 125, len(text)]
+
+        async def collect_chunks() -> list[dict[str, object]]:
+            parser_dict = {}
+            has_tool_calls: dict[int, bool] = {}
+            emitted: list[dict[str, object]] = []
+            start = 0
+            for stop in boundaries:
+                delta = text[start:stop]
+                start = stop
+                async for line in self.chat._process_tool_call_stream(
+                    index=0,
+                    delta=delta,
+                    parser_dict=parser_dict,
+                    content={"meta_info": {"id": "chatcmpl-public"}},
+                    request=request,
+                    has_tool_calls=has_tool_calls,
+                ):
+                    emitted.append(json.loads(line.removeprefix("data: ")))
+            self.assertEqual(has_tool_calls, {0: True})
+            return emitted
+
+        loop = get_or_create_event_loop()
+        payloads = loop.run_until_complete(collect_chunks())
+        deltas = [
+            payload["choices"][0]["delta"]["tool_calls"][0] for payload in payloads
+        ]
+        self.assertEqual([delta["index"] for delta in deltas], [0, 0, 1, 1, 2, 2])
+        self.assertEqual(
+            [delta["function"]["name"] for delta in deltas],
+            ["alpha", None, "beta", None, "alpha", None],
+        )
+        call_ids = [delta["id"] for delta in deltas if delta["id"] is not None]
+        self.assertEqual(len(call_ids), 3)
+        self.assertEqual(len(set(call_ids)), 3)
+
+        state = ChatCompletionStreamState()
+        for payload in payloads:
+            list(state.handle_chunk(ChatCompletionChunk.model_validate(payload)))
+        finish = ChatCompletionChunk.model_validate(
+            {
+                "id": "chatcmpl-public",
+                "object": "chat.completion.chunk",
+                "created": 0,
+                "model": "fixture",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+            }
+        )
+        list(state.handle_chunk(finish))
+        tool_calls = state.get_final_completion().choices[0].message.tool_calls
+        self.assertIsNotNone(tool_calls)
+        self.assertEqual(
+            [call.function.name for call in tool_calls], ["alpha", "beta", "alpha"]
+        )
+        self.assertEqual(
+            [json.loads(call.function.arguments) for call in tool_calls],
+            [{"value": "first"}, {"value": "middle"}, {"value": "last"}],
+        )
+        self.assertEqual([call.id for call in tool_calls], call_ids)
+
+    def test_gemma4_mixed_declared_and_undeclared_json_response(self) -> None:
+        """Expose every valid native call through the public JSON formatter."""
+        self.chat.tool_call_parser = "gemma4"
+        request = ChatCompletionRequest(
+            model="fixture",
+            messages=[{"role": "user", "content": "Send the prepared message."}],
+            tools=[
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "broadcast_piecemeal_outbox",
+                        "parameters": {"type": "object"},
+                    },
+                }
+            ],
+            stream=False,
+        )
+        finish_reason = {"type": "stop", "matched": 50}
+        tool_calls, content, parsed_finish = self.chat._process_tool_calls(
+            text=_RECORDED_MIXED_GEMMA4_TEXT,
+            tools=request.tools,
+            finish_reason=finish_reason,
+            tool_choice="auto",
+        )
+
+        self.assertEqual(content, "")
+        self.assertEqual(parsed_finish, {"type": "tool_calls", "matched": None})
+        self.assertIsNotNone(tool_calls)
+        self.assertEqual([call.index for call in tool_calls], [0, 1])
+        self.assertEqual(
+            [call.function.name for call in tool_calls],
+            [
+                "broadcast_piecemeal_outbox",
+                "communication.send_prepared_text_message",
+            ],
+        )
+        self.assertEqual(
+            [json.loads(call.function.arguments) for call in tool_calls],
+            [
+                {
+                    "conversation_epoch": 5,
+                    "sentence": (
+                        "I can certainly do that. Let me check if this number can "
+                        "receive the link."
+                    ),
+                    "user_turn_index": 5,
+                },
+                {
+                    "draft_id": "txt_f82ade963cd84e0f",
+                    "use_call_origin": True,
+                },
+            ],
+        )
+
+    def test_gemma4_mixed_declared_and_undeclared_sse_assembles(self) -> None:
+        """Keep undeclared native calls structured across SSE chunk boundaries."""
+        self.chat.tool_call_parser = "gemma4"
+        request = ChatCompletionRequest(
+            model="fixture",
+            messages=[{"role": "user", "content": "Send the prepared message."}],
+            tools=[
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "broadcast_piecemeal_outbox",
+                        "parameters": {"type": "object"},
+                    },
+                }
+            ],
+            stream=True,
+        )
+
+        async def collect_chunks() -> list[dict[str, object]]:
+            parser_dict = {}
+            has_tool_calls: dict[int, bool] = {}
+            emitted: list[dict[str, object]] = []
+            for character in _RECORDED_MIXED_GEMMA4_TEXT:
+                async for line in self.chat._process_tool_call_stream(
+                    index=0,
+                    delta=character,
+                    parser_dict=parser_dict,
+                    content={"meta_info": {"id": "chatcmpl-mixed"}},
+                    request=request,
+                    has_tool_calls=has_tool_calls,
+                ):
+                    emitted.append(json.loads(line.removeprefix("data: ")))
+            self.assertEqual(has_tool_calls, {0: True})
+            return emitted
+
+        loop = get_or_create_event_loop()
+        payloads = loop.run_until_complete(collect_chunks())
+        deltas = [
+            payload["choices"][0]["delta"]["tool_calls"][0]
+            for payload in payloads
+        ]
+        self.assertEqual([delta["index"] for delta in deltas], [0, 0, 1, 1])
+        self.assertEqual(
+            [delta["function"]["name"] for delta in deltas],
+            [
+                "broadcast_piecemeal_outbox",
+                None,
+                "communication.send_prepared_text_message",
+                None,
+            ],
+        )
+
+        state = ChatCompletionStreamState()
+        for payload in payloads:
+            list(state.handle_chunk(ChatCompletionChunk.model_validate(payload)))
+        finish = ChatCompletionChunk.model_validate(
+            {
+                "id": "chatcmpl-mixed",
+                "object": "chat.completion.chunk",
+                "created": 0,
+                "model": "fixture",
+                "choices": [
+                    {"index": 0, "delta": {}, "finish_reason": "tool_calls"}
+                ],
+            }
+        )
+        list(state.handle_chunk(finish))
+        tool_calls = state.get_final_completion().choices[0].message.tool_calls
+        self.assertIsNotNone(tool_calls)
+        self.assertEqual(
+            [call.function.name for call in tool_calls],
+            [
+                "broadcast_piecemeal_outbox",
+                "communication.send_prepared_text_message",
+            ],
+        )
+        self.assertEqual(
+            [json.loads(call.function.arguments) for call in tool_calls],
+            [
+                {
+                    "conversation_epoch": 5,
+                    "sentence": (
+                        "I can certainly do that. Let me check if this number can "
+                        "receive the link."
+                    ),
+                    "user_turn_index": 5,
+                },
+                {
+                    "draft_id": "txt_f82ade963cd84e0f",
+                    "use_call_origin": True,
+                },
+            ],
+        )
 
     def test_dpsk_v32_encoding_path(self):
         """Test DeepSeek V3.2 encoding path detection and application."""

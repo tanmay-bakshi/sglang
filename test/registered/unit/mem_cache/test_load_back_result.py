@@ -15,12 +15,12 @@ from sglang.srt.mem_cache.hiradix_cache import HiRadixCache
 
 
 class TestLoadBackResult(unittest.TestCase):
-    """Validates transfer state independently of the full-index tensor."""
+    """Validates transfer state independently of the prefix extension."""
 
     def test_all_fields_are_required(self) -> None:
         with self.assertRaises(TypeError):
             LoadBackResult(  # type: ignore[call-arg]
-                new_full_device_indices=torch.empty(0, dtype=torch.int64),
+                prefix_extension_indices=torch.empty(0, dtype=torch.int64),
                 restored_node=object(),
                 queued_any_component=False,
             )
@@ -39,7 +39,7 @@ class TestLoadBackResult(unittest.TestCase):
         )
 
         self.assertIs(result.restored_node, node)
-        self.assertIs(result.new_full_device_indices, loaded_indices)
+        self.assertIs(result.prefix_extension_indices, loaded_indices)
         self.assertTrue(result.queued_any_component)
         self.assertEqual(result.full_tokens, len(loaded_indices))
         self.assertEqual(result.swa_tokens, 0)
@@ -62,7 +62,7 @@ class TestLoadBackResult(unittest.TestCase):
         )
 
         self.assertIs(result.restored_node, resident_parent)
-        self.assertIs(result.new_full_device_indices, empty_indices)
+        self.assertIs(result.prefix_extension_indices, empty_indices)
         self.assertFalse(result.queued_any_component)
         self.assertEqual(result.full_tokens, 0)
         self.assertEqual(result.swa_tokens, 0)
@@ -89,7 +89,7 @@ class TestLoadBackResult(unittest.TestCase):
         )
 
         self.assertIs(result.restored_node, node)
-        self.assertIs(result.new_full_device_indices, empty_full_indices)
+        self.assertIs(result.prefix_extension_indices, empty_full_indices)
         self.assertTrue(result.queued_any_component)
         self.assertEqual(result.full_tokens, 0)
         self.assertEqual(result.swa_tokens, 0)
