@@ -38,6 +38,7 @@ from sglang.kernels.ops.layernorm.gemma4_fused_ops import (
 from sglang.kernels.ops.quantization.gelu_tanh_and_mul_fp4_quant import (
     gelu_tanh_and_mul_fp4_quant,
 )
+from dual_fp4.linear import TwoPlaneLinearMethod, geglu_pack
 from sglang.srt.distributed import (
     get_pp_group,
 )
@@ -85,7 +86,7 @@ Gemma4TextScaledWordEmbedding = Gemma3TextScaledWordEmbedding
 
 
 class Gemma4MLP(Gemma3MLP):
-    """Gemma 4 dense MLP with a prefill-only fused NVFP4 down-projection input."""
+    """Gemma 4 dense MLP with native packed GeGLU inputs."""
 
     def __init__(
         self,
@@ -111,6 +112,21 @@ class Gemma4MLP(Gemma3MLP):
             prefix=prefix,
         )
         down_quant_method = self.down_proj.quant_method
+        self._use_two_plane_fp4 = (
+            isinstance(down_quant_method, ModelOptFp4LinearMethod)
+            and not down_quant_method.quant_config.is_awq
+            and get_fp4_gemm_runner_backend().is_flashinfer_cutedsl()
+            and hidden_size == 5376
+            and self.down_proj.input_size_per_partition == 10752
+            and get_parallel().tp_size == 2
+            and torch.cuda.get_device_capability() == (10, 3)
+        )
+        if self._use_two_plane_fp4:
+            gate_method = self.gate_up_proj.quant_method
+            if not isinstance(gate_method, ModelOptFp4LinearMethod):
+                raise ValueError("Gate/up and down require matching NVFP4 weight layouts")
+            self.gate_up_proj.quant_method = TwoPlaneLinearMethod(gate_method.quant_config)
+            self.down_proj.quant_method = TwoPlaneLinearMethod(down_quant_method.quant_config)
         self._use_fused_geglu_fp4 = (
             envs.SGLANG_ENABLE_GEMMA4_NVFP4_GEGLU_FUSION.get()
             and is_sm100_supported()
@@ -118,7 +134,7 @@ class Gemma4MLP(Gemma3MLP):
             and not down_quant_method.quant_config.is_awq
             and not get_fp4_gemm_runner_backend().is_marlin()
         )
-        if self._use_fused_geglu_fp4:
+        if self._use_two_plane_fp4 or self._use_fused_geglu_fp4:
             self.down_proj._accepts_prequantized_fp4 = True
 
     def forward(
@@ -126,7 +142,7 @@ class Gemma4MLP(Gemma3MLP):
         x: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         forward_batch: ForwardBatch | None = None,
     ) -> torch.Tensor:
-        """Run the dense MLP, fusing GeGLU and FP4 quantization in prefill.
+        """Run both projections with the input representation selected by their quantization method.
 
         :param x: BF16 or prequantized FP4 MLP input.
         :param forward_batch: Current model-forward metadata.
@@ -138,7 +154,13 @@ class Gemma4MLP(Gemma3MLP):
             and forward_batch is not None
             and forward_batch.forward_mode.is_extend_without_speculative()
         )
-        if use_fused:
+        if self._use_two_plane_fp4:
+            down_input = geglu_pack(
+                gate_up,
+                self.down_proj.two_plane_input_scale,
+                self.down_proj.input_scale_inv,
+            )
+        elif use_fused:
             down_input = gelu_tanh_and_mul_fp4_quant(
                 gate_up,
                 self.down_proj.input_scale_inv,
