@@ -94,6 +94,7 @@ def _dist_topk_post_merge_compact_kernel(
     softcap,
     topk_ids_ptr,
     compact_probs_ptr,
+    compact_draft_zeros_ptr,
     compact_cands_ptr,
     K: tl.constexpr,
     L: tl.constexpr,
@@ -152,6 +153,13 @@ def _dist_topk_post_merge_compact_kernel(
     tl.store(out_row + j, probs, mask=mask)
     tl.store(out_row + K + j, 0.0, mask=(j == 0))
 
+    # Re-zero cached draft_probs buffer in the same fused kernel:
+    # tree_speculative_sampling_target_only mutates draft_probs in place on rejections
+    # (sgl-kernel/csrc/speculative/speculative_sampling.cuh:92).
+    dz_row = compact_draft_zeros_ptr + row * (K + 1)
+    tl.store(dz_row + j, tl.zeros([BLOCK_K], dtype=tl.float32), mask=mask)
+    tl.store(dz_row + K + j, 0.0, mask=(j == 0))
+
     if t == 0:
         tl.store(compact_cands_ptr + b * L + j, K, mask=(j == 0))
     if t < L - 1:
@@ -178,7 +186,8 @@ def _dist_verify_pack_decision_kernel(
     al = tl.maximum(0, tl.minimum(al, L - 1))
     last_idx = tl.load(accept_index_ptr + b * L + al, mask=mask, other=0).to(tl.int64)
     slot = tl.load(predicts_ptr + last_idx, mask=mask, other=0).to(tl.int64)
-    slot = tl.maximum(0, tl.minimum(slot, K - 1))
+    # If speculative sampling ever hits sentinel d-1 (= K), fall back to rank-0 (highest-prob), never K-1.
+    slot = tl.where((slot < 0) | (slot >= K), 0, slot)
     bonus = tl.load(topk_ids_ptr + (b * L + al) * K + slot, mask=mask, other=0).to(tl.int64)
     tl.store(decision_buf_ptr + b, al, mask=mask)
     tl.store(decision_buf_ptr + bs + b, bonus, mask=mask)
@@ -440,6 +449,7 @@ def dist_topk_sampling_verify_to_decision(
         float(final_logit_softcapping or 0.0),
         topk_ids,
         compact_probs,
+        compact_draft_zeros,
         compact_cands,
         K=k_local,
         L=int(draft_token_num),
