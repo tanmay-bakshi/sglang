@@ -729,7 +729,7 @@ class Scheduler(
             self.idle_gpu_lease: Optional[IdleGpuLeaseController] = (
                 IdleGpuLeaseController(
                     rank=self.ps.tp_rank,
-                    gpu_id=self.gpu_id,
+                    gpu_id=self.ps.gpu_id,
                     allowed_socket_dir=self.server_args.idle_lease_socket_dir,
                     default_busy_timeout_ms=self.server_args.idle_lease_busy_timeout_ms,
                 )
@@ -1746,10 +1746,7 @@ class Scheduler(
             # Launch the current batch
             if batch:
                 if self._is_idle_lease_yielded():
-                    assert self.idle_gpu_lease is not None
-                    self.idle_gpu_lease.acquire_before_work(
-                        device_module=self.device_module
-                    )
+                    self._acquire_idle_lease_before_work()
                 result = self.run_batch(batch)
                 self.process_batch_result(batch, result)
             else:
@@ -1813,10 +1810,7 @@ class Scheduler(
             # Launch the current batch
             if batch:
                 if self._is_idle_lease_yielded():
-                    assert self.idle_gpu_lease is not None
-                    self.idle_gpu_lease.acquire_before_work(
-                        device_module=self.device_module
-                    )
+                    self._acquire_idle_lease_before_work()
                 batch_result = self.run_batch(batch)
                 # Fence result processing behind this forward's shared reads.
                 self._apply_war_barrier()

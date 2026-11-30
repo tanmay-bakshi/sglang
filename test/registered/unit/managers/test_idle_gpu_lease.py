@@ -476,8 +476,7 @@ class TestIdleLeaseSchedulerAndTokenizerHooks(CustomTestCase):
             enable_dp_attention_local_control_broadcast=False,
             is_ep_scale_joiner=False,
         )
-        sched.ps = SimpleNamespace(tp_rank=0, tp_size=1, attn_tp_size=1)
-        sched.gpu_id = 0
+        sched.ps = SimpleNamespace(tp_rank=0, gpu_id=0, tp_size=1, attn_tp_size=1)
         sched.tp_cpu_group = None
         sched.attn_tp_cpu_group = None
         sched.device_module = _RecordingDevice([])
@@ -630,6 +629,25 @@ class TestIdleLeaseSchedulerAndTokenizerHooks(CustomTestCase):
 
         with self.assertRaises(ValueError):
             ServerArgs(model_path="dummy", idle_lease_busy_timeout_ms=0)
+
+    def test_scheduler_init_idle_gpu_lease_uses_parallel_state_gpu_id(self):
+        from sglang.srt.managers.scheduler import Scheduler
+
+        dummy = SimpleNamespace(
+            ps=SimpleNamespace(tp_rank=1, gpu_id=3),
+            server_args=SimpleNamespace(
+                enable_idle_gpu_lease=True,
+                idle_lease_socket_dir="/tmp/leases",
+                idle_lease_busy_timeout_ms=250,
+            ),
+        )
+        # Ensure Scheduler.init_idle_gpu_lease reads self.ps.gpu_id (not self.gpu_id).
+        Scheduler.init_idle_gpu_lease(dummy)
+        self.assertIsNotNone(dummy.idle_gpu_lease)
+        self.assertEqual(dummy.idle_gpu_lease.rank, 1)
+        self.assertEqual(dummy.idle_gpu_lease.gpu_id, 3)
+        self.assertEqual(dummy.idle_gpu_lease.allowed_socket_dir, "/tmp/leases")
+        self.assertEqual(dummy.idle_gpu_lease.default_busy_timeout_ms, 250)
 
 
 if __name__ == "__main__":
