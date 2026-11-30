@@ -1064,8 +1064,8 @@ __global__ void gemma4_post_attn_dual_fp4_kernel(
     }
   }
 
-  device::PDLTriggerSecondary<kUsePDL>();
   __syncthreads();
+  device::PDLTriggerSecondary<kUsePDL>();
   if (tid == 0) {
     params.push_counter[blockIdx.x].inc(1);
   }
@@ -1306,8 +1306,8 @@ __global__ void gemma4_post_mlp_kernel(
     }
   }
 
-  device::PDLTriggerSecondary<kUsePDL>();
   __syncthreads();
+  device::PDLTriggerSecondary<kUsePDL>();
   if (tid == 0) {
     params.push_counter[blockIdx.x].inc(1);
   }
