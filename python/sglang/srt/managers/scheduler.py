@@ -335,7 +335,7 @@ TEST_RETRACT_INTERVAL = envs.SGLANG_TEST_RETRACT_INTERVAL.get()
 TEST_RETRACT_NO_PREFILL_BS = envs.SGLANG_TEST_RETRACT_NO_PREFILL_BS.get()
 
 
-DECODE_STEP_MAX_US = 2_000_000
+DECODE_STEP_MAX_US = 500_000
 
 
 def _accumulate_decode_moment(
@@ -355,6 +355,55 @@ def _accumulate_decode_moment(
     totals[3] += b * b
     totals[4] += b * t
     totals[5] += g
+
+
+def _accumulate_prefill_moment(
+    totals: list[float],
+    uncached_tokens: int,
+    cached_tokens: int,
+    span_us: int,
+) -> None:
+    """Sufficient statistics for OLS: span_us ~ beta_0 + beta_u * u + beta_c * c."""
+    if uncached_tokens <= 0 or span_us <= 0:
+        return
+    u = float(uncached_tokens)
+    c = float(max(0, cached_tokens))
+    t = float(span_us)
+    totals[0] += 1.0
+    totals[1] += u
+    totals[2] += c
+    totals[3] += t
+    totals[4] += u * u
+    totals[5] += u * c
+    totals[6] += c * c
+    totals[7] += u * t
+    totals[8] += c * t
+
+
+def _accumulate_decode_kv_moment(
+    totals: list[float],
+    batch_size: int,
+    active_kv_tokens: int,
+    step_us: int,
+    generated: int,
+) -> None:
+    """Sufficient statistics for OLS: step_us ~ alpha_0 + alpha_b * b + alpha_S * S."""
+    if batch_size <= 0 or step_us <= 0:
+        return
+    b = float(batch_size)
+    s = float(max(0, active_kv_tokens))
+    t = float(step_us)
+    g = float(generated)
+    totals[0] += 1.0
+    totals[1] += b
+    totals[2] += s
+    totals[3] += t
+    totals[4] += b * b
+    totals[5] += b * s
+    totals[6] += s * s
+    totals[7] += b * t
+    totals[8] += s * t
+    totals[9] += g
 
 
 _is_npu = is_npu()
@@ -2065,7 +2114,11 @@ class Scheduler(
         self.total_prefill_uncached_tokens = 0
         self.total_prefill_busy_us = 0
         self.decode_moment_totals: list[float] = [0.0] * 6
+        self.prefill_moment_totals: list[float] = [0.0] * 9
+        self.decode_kv_moment_totals: list[float] = [0.0] * 10
+        self.total_retracted_reqs = 0
         self._prev_decode_launch_ts: Optional[float] = None
+        self._prev_decode_forward_iter: Optional[int] = None
         self.load_inquirer = SchedulerLoadInquirer(
             disaggregation_mode=self.disaggregation_mode,
             ps=self.ps,
@@ -2089,6 +2142,12 @@ class Scheduler(
             get_total_prefill_uncached_tokens=lambda: self.total_prefill_uncached_tokens,
             get_total_prefill_busy_us=lambda: self.total_prefill_busy_us,
             get_decode_moment_totals=lambda: self.decode_moment_totals,
+            get_prefill_moment_totals=lambda: self.prefill_moment_totals,
+            get_decode_kv_moment_totals=lambda: self.decode_kv_moment_totals,
+            get_queue_time_compact=lambda: getattr(
+                self.metrics_reporter.metrics_collector, "queue_time_compact", None
+            ),
+            get_total_retracted_reqs=lambda: self.total_retracted_reqs,
         )
 
     def init_output_streamer(self) -> None:
@@ -3447,6 +3506,8 @@ class Scheduler(
             )
 
             self.metrics_reporter.num_retracted_reqs = len(retracted_reqs)
+            if len(retracted_reqs) > 0:
+                self.total_retracted_reqs += len(retracted_reqs)
             if self.metrics_reporter.enable_metrics and len(retracted_reqs) > 0:
                 self.metrics_reporter.metrics_collector.increment_retracted_reqs(
                     num_retracted_reqs=len(retracted_reqs),
@@ -3878,27 +3939,67 @@ class Scheduler(
     ) -> None:
         mode = batch.forward_mode
         is_prefill = mode.is_extend_without_speculative()
-        if not (is_prefill or mode.is_decode() or mode.is_target_verify()):
+        is_decode_step = mode.is_decode() or mode.is_target_verify()
+        if not (is_prefill or is_decode_step):
+            # Idle/prebuilt step breaks consecutive decode launch continuity.
+            self._prev_decode_launch_ts = None
+            self._prev_decode_forward_iter = None
             return
         if all(is_health_check_generate_req(req) for req in batch.reqs):
+            self._prev_decode_launch_ts = None
+            self._prev_decode_forward_iter = None
             return
         if is_prefill:
-            # Busy span = run_batch entry -> result processed.
+            # Prefill interrupts decode cadence; clear decode launch cursor so
+            # the next decode step never attributes prefill time to decode.
+            self._prev_decode_launch_ts = None
+            self._prev_decode_forward_iter = None
             span_us = int((time.monotonic() - batch.launch_ts) * 1e6)
-            self.total_prefill_busy_us += span_us
-            self.total_prefill_uncached_tokens += batch.extend_num_tokens
+            if span_us > 0:
+                uncached = int(batch.extend_num_tokens or 0)
+                seq_sum = (
+                    int(batch.seq_lens_sum)
+                    if batch.seq_lens_sum is not None
+                    else sum(req.seqlen for req in batch.reqs)
+                )
+                cached = max(0, seq_sum - uncached)
+                self.total_prefill_busy_us += span_us
+                self.total_prefill_uncached_tokens += uncached
+                _accumulate_prefill_moment(
+                    self.prefill_moment_totals, uncached, cached, span_us
+                )
         else:
             batch_size = len(batch.reqs)
-            if self._prev_decode_launch_ts is not None:
+            cur_iter = getattr(batch, "forward_iter", None)
+            if (
+                self._prev_decode_launch_ts is not None
+                and self._prev_decode_forward_iter is not None
+                and cur_iter is not None
+                and cur_iter == self._prev_decode_forward_iter + 1
+            ):
                 step_us = int((batch.launch_ts - self._prev_decode_launch_ts) * 1e6)
                 if 0 < step_us < DECODE_STEP_MAX_US:
+                    generated = batch_size + result.num_correct_drafts
+                    active_kv = (
+                        int(batch.seq_lens_sum)
+                        if batch.seq_lens_sum is not None
+                        else sum(req.seqlen for req in batch.reqs)
+                    )
                     _accumulate_decode_moment(
                         self.decode_moment_totals,
                         batch_size,
                         step_us,
-                        batch_size + result.num_correct_drafts,
+                        generated,
+                    )
+                    _accumulate_decode_kv_moment(
+                        self.decode_kv_moment_totals,
+                        batch_size,
+                        active_kv,
+                        step_us,
+                        generated,
                     )
             self._prev_decode_launch_ts = batch.launch_ts
+            self._prev_decode_forward_iter = cur_iter
 
     def maybe_send_health_check_signal(self):
         if self.return_health_check_ipcs:

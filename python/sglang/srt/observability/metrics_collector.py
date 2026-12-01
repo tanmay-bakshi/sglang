@@ -15,13 +15,14 @@
 
 from __future__ import annotations
 
+import bisect
 import dataclasses
 import logging
 import os
 import time
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple, Union
 
 from sglang.srt.disaggregation.utils import DisaggregationMode
 from sglang.srt.environ import envs
@@ -39,6 +40,110 @@ if TYPE_CHECKING:
 SGLANG_TEST_REQUEST_TIME_STATS = get_bool_env_var("SGLANG_TEST_REQUEST_TIME_STATS")
 
 logger = logging.getLogger(__name__)
+
+
+# Fine-grained fixed log-spaced upper bounds (seconds) exported via /v1/loads
+# so downstream routers can compute exact windowed p50/p95/p99 without
+# scraping Prometheus or relying on streaming SSE responses.
+QUEUE_HIST_BOUNDS: Tuple[float, ...] = (
+    0.001,
+    0.002,
+    0.005,
+    0.010,
+    0.020,
+    0.035,
+    0.050,
+    0.075,
+    0.100,
+    0.200,
+    0.500,
+    1.0,
+    2.0,
+    5.0,
+    10.0,
+)
+TTFT_HIST_BOUNDS: Tuple[float, ...] = (
+    0.02,
+    0.05,
+    0.10,
+    0.15,
+    0.20,
+    0.30,
+    0.40,
+    0.50,
+    0.75,
+    1.0,
+    1.5,
+    2.0,
+    3.0,
+    5.0,
+    10.0,
+    20.0,
+    40.0,
+)
+ITL_HIST_BOUNDS: Tuple[float, ...] = (
+    0.0005,
+    0.0010,
+    0.0015,
+    0.0020,
+    0.0025,
+    0.0030,
+    0.0040,
+    0.0050,
+    0.0070,
+    0.0100,
+    0.0150,
+    0.0250,
+    0.0500,
+    0.1000,
+    0.2500,
+)
+E2E_HIST_BOUNDS: Tuple[float, ...] = (
+    0.10,
+    0.25,
+    0.50,
+    0.75,
+    1.0,
+    1.5,
+    2.0,
+    3.0,
+    4.0,
+    6.0,
+    10.0,
+    15.0,
+    25.0,
+    40.0,
+    80.0,
+)
+
+
+class CompactLatencyHistogram:
+    """Zero-allocation monotonic latency histogram for fast /v1/loads export."""
+
+    __slots__ = ("bounds", "counts", "sum_s", "count")
+
+    def __init__(self, bounds: Tuple[float, ...]):
+        self.bounds = bounds
+        # Non-cumulative bin counts; last bin holds observations > bounds[-1].
+        self.counts: List[int] = [0] * (len(bounds) + 1)
+        self.sum_s: float = 0.0
+        self.count: int = 0
+
+    def observe(self, value_s: float, weight: int = 1) -> None:
+        if weight <= 0 or value_s < 0.0:
+            return
+        idx = bisect.bisect_left(self.bounds, value_s)
+        self.counts[idx] += weight
+        self.sum_s += value_s * weight
+        self.count += weight
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "bounds": list(self.bounds),
+            "counts": list(self.counts),
+            "sum_s": self.sum_s,
+            "count": self.count,
+        }
 
 
 @dataclass
@@ -684,6 +789,7 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         # =================================================================
         # Request latency
         # =================================================================
+        self.queue_time_compact = CompactLatencyHistogram(QUEUE_HIST_BOUNDS)
         self.queue_time = Histogram(
             name="sglang:queue_time_seconds",
             documentation="Histogram of queueing time in seconds.",
@@ -1152,6 +1258,7 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         self.per_stage_req_latency_seconds.labels(**labels_with_stage).observe(latency)
 
     def observe_queue_time(self, latency: float) -> None:
+        self.queue_time_compact.observe(float(latency))
         self._log_histogram(self.queue_time, latency)
 
     def observe_weight_load(self, duration_seconds: float, source: str) -> None:
@@ -1657,6 +1764,17 @@ class TokenizerMetricsCollector(_StatLoggerDIMixin):
             buckets=bucket_e2e_request_latency,
         )
 
+        self.ttft_compact = CompactLatencyHistogram(TTFT_HIST_BOUNDS)
+        self.itl_compact = CompactLatencyHistogram(ITL_HIST_BOUNDS)
+        self.e2e_compact = CompactLatencyHistogram(E2E_HIST_BOUNDS)
+
+    def export_latency_histograms(self) -> Dict[str, Any]:
+        return {
+            "ttft": self.ttft_compact.to_dict(),
+            "itl": self.itl_compact.to_dict(),
+            "e2e": self.e2e_compact.to_dict(),
+        }
+
     def observe_one_finished_request(
         self,
         labels: Dict[str, str],
@@ -1702,6 +1820,7 @@ class TokenizerMetricsCollector(_StatLoggerDIMixin):
         if has_grammar:
             self.num_so_requests_total.labels(**labels).inc(1)
         self.histogram_e2e_request_latency.labels(**labels).observe(float(e2e_latency))
+        self.e2e_compact.observe(float(e2e_latency))
         self.prompt_tokens_histogram.labels(**labels).observe(float(prompt_tokens))
         self.uncached_prompt_tokens_histogram.labels(**labels).observe(
             float(prompt_tokens - cached_tokens)
@@ -1713,6 +1832,7 @@ class TokenizerMetricsCollector(_StatLoggerDIMixin):
     def observe_time_to_first_token(
         self, labels: Dict[str, str], value: float, *, stream: bool
     ):
+        self.ttft_compact.observe(float(value))
         self.histogram_time_to_first_token.labels(
             **labels, stream="true" if stream else "false"
         ).observe(value)
@@ -1734,6 +1854,7 @@ class TokenizerMetricsCollector(_StatLoggerDIMixin):
         self, labels: Dict[str, str], internval: float, num_new_tokens: int
     ):
         adjusted_interval = internval / num_new_tokens
+        self.itl_compact.observe(float(adjusted_interval), weight=int(num_new_tokens))
 
         # A faster version of the Histogram::observe which observes multiple values at the same time.
         # reference: https://github.com/prometheus/client_python/blob/v0.21.1/prometheus_client/metrics.py#L639

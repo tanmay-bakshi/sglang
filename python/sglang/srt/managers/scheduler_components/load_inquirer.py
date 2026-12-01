@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Callable, Optional
 
 from sglang.srt.disaggregation.utils import DisaggregationMode
 from sglang.srt.managers.load_snapshot import (
@@ -53,6 +53,10 @@ class SchedulerLoadInquirer:
     get_total_prefill_uncached_tokens: Callable
     get_total_prefill_busy_us: Callable
     get_decode_moment_totals: Callable
+    get_prefill_moment_totals: Optional[Callable] = None
+    get_decode_kv_moment_totals: Optional[Callable] = None
+    get_queue_time_compact: Optional[Callable] = None
+    get_total_retracted_reqs: Optional[Callable] = None
 
     def _get_num_pending_tokens(self, chunk_deduct: int = 0) -> int:
         """Get the total number of tokens pending prefill.
@@ -197,6 +201,34 @@ class SchedulerLoadInquirer:
         totals = self.get_decode_moment_totals()
         decode_moments = list(totals) if totals[0] > 0 else None
 
+        prefill_moments = None
+        if self.get_prefill_moment_totals is not None:
+            p_totals = self.get_prefill_moment_totals()
+            if p_totals and p_totals[0] > 0:
+                prefill_moments = list(p_totals)
+
+        decode_kv_moments = None
+        if self.get_decode_kv_moment_totals is not None:
+            dkv_totals = self.get_decode_kv_moment_totals()
+            if dkv_totals and dkv_totals[0] > 0:
+                decode_kv_moments = list(dkv_totals)
+
+        queue_time_hist_counts = None
+        queue_time_sum_s = 0.0
+        queue_time_count = 0
+        if self.get_queue_time_compact is not None:
+            q_hist = self.get_queue_time_compact()
+            if q_hist is not None:
+                queue_time_hist_counts = list(q_hist.counts)
+                queue_time_sum_s = float(q_hist.sum_s)
+                queue_time_count = int(q_hist.count)
+
+        total_retracted_reqs = (
+            int(self.get_total_retracted_reqs())
+            if self.get_total_retracted_reqs is not None
+            else 0
+        )
+
         return LoadSnapshot(
             dp_rank=int(self.ps.dp_rank) if self.ps.dp_rank is not None else 0,
             timestamp=time.time(),
@@ -220,4 +252,10 @@ class SchedulerLoadInquirer:
             total_prefill_uncached_tokens=self.get_total_prefill_uncached_tokens(),
             total_prefill_busy_us=self.get_total_prefill_busy_us(),
             decode_moments=decode_moments,
+            prefill_moments=prefill_moments,
+            decode_kv_moments=decode_kv_moments,
+            queue_time_hist_counts=queue_time_hist_counts,
+            queue_time_sum_s=queue_time_sum_s,
+            queue_time_count=queue_time_count,
+            total_retracted_reqs=total_retracted_reqs,
         )

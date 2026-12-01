@@ -202,8 +202,17 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
     # cumulative counters
     total_prefill_uncached_tokens: int = 0
     total_prefill_busy_us: int = 0
-    # Decode step-time moment sums
+    # Decode step-time moment sums: [N, sum_b, sum_t_us, sum_b2, sum_bt, sum_gen]
     decode_moments: Optional[list[float]] = None
+    # Prefill 2-feature moment sums: [N, sum_u, sum_c, sum_t_us, sum_u2, sum_uc, sum_c2, sum_ut, sum_ct]
+    prefill_moments: Optional[list[float]] = None
+    # Decode 2-feature KV-aware moment sums: [N, sum_b, sum_S, sum_t_us, sum_b2, sum_bS, sum_S2, sum_bt, sum_St, sum_gen]
+    decode_kv_moments: Optional[list[float]] = None
+    # Compact cumulative queue-time histogram matching QUEUE_HIST_BOUNDS
+    queue_time_hist_counts: Optional[list[int]] = None
+    queue_time_sum_s: float = 0.0
+    queue_time_count: int = 0
+    total_retracted_reqs: int = 0
 
     memory: Optional[MemoryMetrics] = None
     speculative: Optional[SpeculativeMetrics] = None

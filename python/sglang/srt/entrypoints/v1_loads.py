@@ -26,6 +26,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response
 
+from sglang.srt.observability.metrics_collector import QUEUE_HIST_BOUNDS
 from sglang.srt.utils import get_device_name
 from sglang.version import __version__
 
@@ -120,13 +121,45 @@ async def get_loads(
         return _format_loads_prometheus(load_results, include_set)
 
     loads = []
+    queue_counts = None
+    queue_sum_s = 0.0
+    queue_count = 0
+    retracted_total = 0
     for load in load_results:
         d = load.to_dict(include_set)
         loads.append(d)
+        if load.queue_time_hist_counts is not None:
+            if queue_counts is None:
+                queue_counts = list(load.queue_time_hist_counts)
+            elif len(queue_counts) == len(load.queue_time_hist_counts):
+                for idx, val in enumerate(load.queue_time_hist_counts):
+                    queue_counts[idx] += val
+            queue_sum_s += float(load.queue_time_sum_s)
+            queue_count += int(load.queue_time_count)
+        retracted_total += int(load.total_retracted_reqs)
 
-    return {
+    latency_histograms = None
+    mc = getattr(tokenizer_manager, "metrics_collector", None)
+    if mc is not None and hasattr(mc, "export_latency_histograms"):
+        latency_histograms = mc.export_latency_histograms()
+    if queue_counts is not None:
+        if latency_histograms is None:
+            latency_histograms = {}
+        latency_histograms["queue"] = {
+            "bounds": list(QUEUE_HIST_BOUNDS),
+            "counts": queue_counts,
+            "sum_s": queue_sum_s,
+            "count": queue_count,
+        }
+    if latency_histograms is not None:
+        latency_histograms["retracted_total"] = retracted_total
+
+    resp = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "version": __version__,
         "accelerator": _accelerator_name(),
         "loads": loads,
     }
+    if latency_histograms is not None:
+        resp["latency_histograms"] = latency_histograms
+    return resp
