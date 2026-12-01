@@ -26,7 +26,10 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response
 
-from sglang.srt.observability.metrics_collector import QUEUE_HIST_BOUNDS
+from sglang.srt.observability.metrics_collector import (
+    ITL_HIST_BOUNDS,
+    QUEUE_HIST_BOUNDS,
+)
 from sglang.srt.utils import get_device_name
 from sglang.version import __version__
 
@@ -124,6 +127,9 @@ async def get_loads(
     queue_counts = None
     queue_sum_s = 0.0
     queue_count = 0
+    sched_itl_counts = None
+    sched_itl_sum_s = 0.0
+    sched_itl_count = 0
     retracted_total = 0
     for load in load_results:
         d = load.to_dict(include_set)
@@ -136,12 +142,31 @@ async def get_loads(
                     queue_counts[idx] += val
             queue_sum_s += float(load.queue_time_sum_s)
             queue_count += int(load.queue_time_count)
+        if load.itl_hist_counts is not None:
+            if sched_itl_counts is None:
+                sched_itl_counts = list(load.itl_hist_counts)
+            elif len(sched_itl_counts) == len(load.itl_hist_counts):
+                for idx, val in enumerate(load.itl_hist_counts):
+                    sched_itl_counts[idx] += val
+            sched_itl_sum_s += float(load.itl_sum_s)
+            sched_itl_count += int(load.itl_count)
         retracted_total += int(load.total_retracted_reqs)
 
     latency_histograms = None
     mc = getattr(tokenizer_manager, "metrics_collector", None)
     if mc is not None and hasattr(mc, "export_latency_histograms"):
         latency_histograms = mc.export_latency_histograms()
+    if sched_itl_counts is not None and sched_itl_count > 0:
+        if latency_histograms is None:
+            latency_histograms = {}
+        tok_itl_count = int((latency_histograms.get("itl") or {}).get("count", 0))
+        if tok_itl_count == 0:
+            latency_histograms["itl"] = {
+                "bounds": list(ITL_HIST_BOUNDS),
+                "counts": sched_itl_counts,
+                "sum_s": sched_itl_sum_s,
+                "count": sched_itl_count,
+            }
     if queue_counts is not None:
         if latency_histograms is None:
             latency_histograms = {}

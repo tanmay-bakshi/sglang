@@ -212,6 +212,11 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
     queue_time_hist_counts: Optional[list[int]] = None
     queue_time_sum_s: float = 0.0
     queue_time_count: int = 0
+    # Compact cumulative scheduler-level per-step ITL histogram matching ITL_HIST_BOUNDS
+    # (populates for both streaming and non-streaming requests)
+    itl_hist_counts: Optional[list[int]] = None
+    itl_sum_s: float = 0.0
+    itl_count: int = 0
     total_retracted_reqs: int = 0
 
     memory: Optional[MemoryMetrics] = None

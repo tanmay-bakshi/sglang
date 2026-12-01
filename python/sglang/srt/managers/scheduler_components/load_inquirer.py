@@ -56,6 +56,7 @@ class SchedulerLoadInquirer:
     get_prefill_moment_totals: Optional[Callable] = None
     get_decode_kv_moment_totals: Optional[Callable] = None
     get_queue_time_compact: Optional[Callable] = None
+    get_itl_compact: Optional[Callable] = None
     get_total_retracted_reqs: Optional[Callable] = None
 
     def _get_num_pending_tokens(self, chunk_deduct: int = 0) -> int:
@@ -223,6 +224,16 @@ class SchedulerLoadInquirer:
                 queue_time_sum_s = float(q_hist.sum_s)
                 queue_time_count = int(q_hist.count)
 
+        itl_hist_counts = None
+        itl_sum_s = 0.0
+        itl_count = 0
+        if self.get_itl_compact is not None:
+            i_hist = self.get_itl_compact()
+            if i_hist is not None:
+                itl_hist_counts = list(i_hist.counts)
+                itl_sum_s = float(i_hist.sum_s)
+                itl_count = int(i_hist.count)
+
         total_retracted_reqs = (
             int(self.get_total_retracted_reqs())
             if self.get_total_retracted_reqs is not None
@@ -257,5 +268,8 @@ class SchedulerLoadInquirer:
             queue_time_hist_counts=queue_time_hist_counts,
             queue_time_sum_s=queue_time_sum_s,
             queue_time_count=queue_time_count,
+            itl_hist_counts=itl_hist_counts,
+            itl_sum_s=itl_sum_s,
+            itl_count=itl_count,
             total_retracted_reqs=total_retracted_reqs,
         )

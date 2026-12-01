@@ -2111,11 +2111,17 @@ class Scheduler(
         )
 
     def init_load_inquirer(self) -> None:
+        from sglang.srt.observability.metrics_collector import (
+            ITL_HIST_BOUNDS,
+            CompactLatencyHistogram,
+        )
+
         self.total_prefill_uncached_tokens = 0
         self.total_prefill_busy_us = 0
         self.decode_moment_totals: list[float] = [0.0] * 6
         self.prefill_moment_totals: list[float] = [0.0] * 9
         self.decode_kv_moment_totals: list[float] = [0.0] * 10
+        self.scheduler_itl_compact = CompactLatencyHistogram(ITL_HIST_BOUNDS)
         self.total_retracted_reqs = 0
         self._prev_decode_launch_ts: Optional[float] = None
         self._prev_decode_forward_iter: Optional[int] = None
@@ -2147,6 +2153,7 @@ class Scheduler(
             get_queue_time_compact=lambda: getattr(
                 self.metrics_reporter.metrics_collector, "queue_time_compact", None
             ),
+            get_itl_compact=lambda: self.scheduler_itl_compact,
             get_total_retracted_reqs=lambda: self.total_retracted_reqs,
         )
 
@@ -3998,6 +4005,10 @@ class Scheduler(
                         step_us,
                         generated,
                     )
+                    if generated > 0 and batch_size > 0:
+                        self.scheduler_itl_compact.observe(
+                            (step_us * 1e-6) * (batch_size / generated)
+                        )
             self._prev_decode_launch_ts = batch.launch_ts
             self._prev_decode_forward_iter = cur_iter
 
