@@ -639,80 +639,177 @@ async def validate_json_request(raw_request: Request):
 ##### Native API endpoints #####
 
 
+def _check_lightweight_health(tokenizer_manager) -> Response:
+    """Zero-GPU liveness check for GET /health when generation checks are disabled.
+
+    Verifies server readiness/health status and, when a scheduler load snapshot
+    reader is active, requires every DP rank's /dev/shm heartbeat timestamp to
+    be fresh so hung or crashed scheduler loops still return 503.
+    """
+    if tokenizer_manager.gracefully_exit:
+        logger.info("Health check request received during shutdown. Returning 503.")
+        return Response(status_code=503)
+
+    if tokenizer_manager.server_status != ServerStatus.Up:
+        return Response(status_code=503)
+
+    max_age = envs.SGLANG_HEALTH_SNAPSHOT_MAX_AGE_SECONDS.get()
+    reader = getattr(tokenizer_manager, "load_snapshot_reader", None)
+    if reader is not None and max_age > 0:
+        try:
+            loads = reader.read_all()
+        except Exception as exc:
+            logger.warning("Lightweight health check failed reading load snapshots: %s", exc)
+            return Response(status_code=503)
+        expected_dp = max(1, int(getattr(tokenizer_manager.server_args, "dp_size", 1) or 1))
+        if len(loads) < expected_dp:
+            logger.warning(
+                "Lightweight health check failed: expected %d load snapshots, got %d",
+                expected_dp,
+                len(loads),
+            )
+            return Response(status_code=503)
+        now = time.time()
+        for snap in loads:
+            snap_ts = getattr(snap, "timestamp", 0.0)
+            age = now - snap_ts
+            if snap_ts <= 0 or age > max_age:
+                logger.warning(
+                    "Lightweight health check failed: stale scheduler snapshot "
+                    "(dp_rank=%s age=%.2fs max=%.2fs)",
+                    getattr(snap, "dp_rank", "?"),
+                    age,
+                    max_age,
+                )
+                return Response(status_code=503)
+
+    return Response(status_code=200)
+
+
+def _health_generate_input_ids(tokenizer_manager) -> list[int]:
+    """Choose a short dummy prompt for /health_generate.
+
+    When prefill CUDA graphs are captured (e.g. min bucket 32 with padding factor 2),
+    a 1-token prompt misses the smallest bucket and falls back to eager prefill.
+    Using ceil(min_bucket / 2) tokens when strictly smaller than page_size hits the
+    smallest prefill CUDA graph without caching into page-aligned radix blocks.
+    """
+    if not tokenizer_manager.is_generation:
+        return [0]
+    server_args = getattr(tokenizer_manager, "server_args", None)
+    cg_bs = getattr(server_args, "cuda_graph_bs_prefill", None) if server_args is not None else None
+    page_size = int(getattr(server_args, "page_size", 1) or 1) if server_args is not None else 1
+    if cg_bs:
+        valid_bs = [int(b) for b in cg_bs if int(b) > 0]
+        if valid_bs:
+            min_bs = min(valid_bs)
+            target_len = (min_bs + 1) // 2
+            if 1 < target_len < page_size:
+                return [0] * target_len
+    return [0]
+
+
 @app.get("/health")
 @app.get("/health_generate")
 async def health_generate(request: Request) -> Response:
     """
-    Check the health of the inference server by sending a special request to generate one token.
+    Check the health of the inference server.
 
-    If the server is running something, this request will be ignored, so it creates zero overhead.
-    If the server is not running anything, this request will be run, so we know whether the server is healthy.
+    When ``SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION=0``, ``GET /health`` runs a
+    zero-GPU liveness check (server status + fresh scheduler /dev/shm load
+    snapshot heartbeat), while ``GET /health_generate`` always performs a
+    synthetic 1-token generation check.
     """
 
-    if _global_state.tokenizer_manager.gracefully_exit:
+    tm = _global_state.tokenizer_manager
+    if tm.gracefully_exit:
         logger.info("Health check request received during shutdown. Returning 503.")
         return Response(status_code=503)
 
-    if _global_state.tokenizer_manager.server_status == ServerStatus.Starting:
-        return Response(status_code=503)
-
+    force_generate = request.url.path == "/health_generate" or (
+        request.query_params.get("generate", "").lower() in ("1", "true", "yes")
+    )
     if (
         not envs.SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION.get()
-        and request.url.path == "/health"
+        and not force_generate
     ):
-        return Response(status_code=200)
+        return _check_lightweight_health(tm)
+
+    if tm.server_status == ServerStatus.Starting:
+        return Response(status_code=503)
 
     sampling_params = {"max_new_tokens": 1, "temperature": 0.0}
     # uuid keeps rids unique across tokenizer workers (a bare time.time() can
     # collide and crash the shared DetokenizerManager decode_status).
     rid = f"{HEALTH_CHECK_RID_PREFIX}_{uuid.uuid4().hex}"
+    input_ids = _health_generate_input_ids(tm)
 
-    if _global_state.tokenizer_manager.is_generation:
+    if tm.is_generation:
         gri = GenerateReqInput(
             rid=rid,
-            input_ids=[0],
+            input_ids=input_ids,
             sampling_params=sampling_params,
             log_metrics=False,
         )
         if (
-            _global_state.tokenizer_manager.server_args.disaggregation_mode
+            tm.server_args.disaggregation_mode
             != DisaggregationMode.NULL.value
         ):
             gri.bootstrap_host = FAKE_BOOTSTRAP_HOST
             gri.bootstrap_room = 0
     else:
         gri = EmbeddingReqInput(
-            rid=rid, input_ids=[0], sampling_params=sampling_params, log_metrics=False
+            rid=rid, input_ids=input_ids, sampling_params=sampling_params, log_metrics=False
         )
 
     async def gen():
-        async for _ in _global_state.tokenizer_manager.generate_request(gri, request):
+        async for _ in tm.generate_request(gri, request):
             break
 
     task = asyncio.create_task(gen())
 
     # As long as we receive any response from the detokenizer/scheduler, we consider the server is healthy.
     tic = time.time()
-    while time.time() < tic + HEALTH_CHECK_TIMEOUT:
-        await asyncio.sleep(1)
-        if _global_state.tokenizer_manager.last_receive_tstamp > tic:
+    deadline = tic + HEALTH_CHECK_TIMEOUT
+    try:
+        while True:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
+            done, _ = await asyncio.wait({task}, timeout=min(0.05, remaining))
+            if tm.last_receive_tstamp > tic:
+                if not task.done():
+                    task.cancel()
+                elif not task.cancelled():
+                    task.exception()
+                tm.rid_to_state.pop(rid, None)
+                tm.server_status = ServerStatus.Up
+                return Response(status_code=200)
+            if done:
+                exc = None if task.cancelled() else task.exception()
+                if exc is not None:
+                    logger.error(f"Health check generation failed: {exc}")
+                    tm.rid_to_state.pop(rid, None)
+                    tm.server_status = ServerStatus.UnHealthy
+                    return Response(status_code=503)
+                tm.rid_to_state.pop(rid, None)
+                tm.server_status = ServerStatus.Up
+                return Response(status_code=200)
+    finally:
+        if not task.done():
             task.cancel()
-            _global_state.tokenizer_manager.rid_to_state.pop(rid, None)
-            _global_state.tokenizer_manager.server_status = ServerStatus.Up
-            return Response(status_code=200)
+        tm.rid_to_state.pop(rid, None)
 
-    task.cancel()
     tic_time = time.strftime("%H:%M:%S", time.localtime(tic))
     last_receive_time = time.strftime(
-        "%H:%M:%S", time.localtime(_global_state.tokenizer_manager.last_receive_tstamp)
+        "%H:%M:%S", time.localtime(tm.last_receive_tstamp)
     )
     logger.error(
         f"Health check failed. Server couldn't get a response from detokenizer for last "
         f"{HEALTH_CHECK_TIMEOUT} seconds. tic start time: {tic_time}. "
         f"last_heartbeat time: {last_receive_time}"
     )
-    _global_state.tokenizer_manager.rid_to_state.pop(rid, None)
-    _global_state.tokenizer_manager.server_status = ServerStatus.UnHealthy
+    tm.server_status = ServerStatus.UnHealthy
     return Response(status_code=503)
 
 

@@ -891,6 +891,7 @@ class Envs:
 
     # Health Check
     SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION = EnvBool(True)
+    SGLANG_HEALTH_SNAPSHOT_MAX_AGE_SECONDS = EnvFloat(20.0)
 
     # Crash diagnostics
     SGLANG_PYSPY_DUMP_BEFORE_CRASH = EnvBool(True)
